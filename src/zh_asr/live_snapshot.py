@@ -76,22 +76,22 @@ def dictation_history(log):
             elif message.startswith("microphone open failed"):
                 unavailable = message.endswith("(unavailable)") or (
                     message == "microphone open failed" and raw_bluetooth_attempts and all(raw_bluetooth_attempts))
-                problem = "没有可用连接" if unavailable else "打不开"
+                problem = "没连上" if unavailable else "打不开"
                 latest = f"最近一次没录到：{device}{problem}"
             elif message.startswith("microphone open timed out"):
                 latest = f"最近一次没录到：{device}打开超时"
             elif message.startswith("microphone capture started"):
                 opened = True
-                latest = "最近一次已开麦，暂无新的出字记录"
+                latest = "最近一次开了麦，还没有出字"
             elif (message.startswith("microphone capture closing") and " samples=0 " in message
-                  and latest == "最近一次已开麦，暂无新的出字记录"):
-                latest = "最近一次没录到：开麦后没收到录音数据"
+                  and latest == "最近一次开了麦，还没有出字"):
+                latest = "最近一次没录到：麦开了，但没收到声音"
             elif opened and message in {"dictation session failed", "dictation initialization failed"}:
                 latest = "最近一次听写故障：语音模型运行失败"
             elif message == "dictation text insertion failed":
-                latest = "最近一次听写故障：已识别，但文字写入失败"
+                latest = "最近一次听写故障：识别出了字，但没能打进输入框"
             elif message == "dictation text available to copy; insertion temporarily unavailable":
-                latest = "最近一次已识别，暂时无法写入，可复制文字"
+                latest = "最近一次识别出了字，当时没有能打字的地方，文字可以复制"
             elif message == "dictation text inserted":
                 last_text, latest = at, "最近一次已出字"
     if not checked:
@@ -101,7 +101,7 @@ def dictation_history(log):
     if last_text:
         parts = [f"最近出字 {last_text:%m-%d %H:%M}"]
     elif legacy_return:
-        parts = [f"最近模型返回 {legacy_return:%m-%d %H:%M}（旧日志未记是否出字）"]
+        parts = [f"最近一次识别 {legacy_return:%m-%d %H:%M}（那时的日志不记有没有出字）"]
     elif not starts:
         parts = ["留存日志里还没有启动听写的记录"]
     else:
@@ -112,7 +112,7 @@ def dictation_history(log):
         parts.append(latest)
     median = statistics.median(samples) if samples else None
     if median is not None:
-        parts.append(f"历史模型返回中位 {median:.3f} 秒（{len(samples)} 段）")
+        parts.append(f"以往每段识别用时中位数 {median:.3f} 秒（共 {len(samples)} 段）")
     return dict(text="；".join(parts), scope="留存的桌面听写日志", median_seconds=median, samples=len(samples),
                 through=through.isoformat() if through else None)
 
