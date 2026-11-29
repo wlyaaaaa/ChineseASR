@@ -18,6 +18,10 @@ LOG = logging.getLogger("zh_asr.dictation.audio")
 class MicrophoneOpenError(RuntimeError):
     """A named input device could not be refreshed, selected, or started."""
 
+    def __init__(self, detail: str, *, unavailable: bool = False):
+        super().__init__(detail)
+        self.unavailable = unavailable
+
 
 _HOST_API_ORDER = ("wasapi", "mme", "directsound", "wdm")
 _BLOCK_MS = 20
@@ -171,7 +175,7 @@ def open_microphone(
     candidates = _candidate_devices(requested)
     if not candidates:
         label = "Windows 默认输入设备" if requested is None else repr(requested)
-        raise MicrophoneOpenError(f"指定输入设备不存在或没有输入通道：{label}")
+        raise MicrophoneOpenError(f"指定输入设备不存在或没有输入通道：{label}", unavailable=True)
 
     sample_rate = int(getattr(settings, "sample_rate", 16000))
     failures: list[str] = []
@@ -240,4 +244,8 @@ def open_microphone(
 
     label = "Windows 默认输入设备" if requested is None else repr(requested)
     detail = "; ".join(failures) or "没有可用的输入端点"
-    raise MicrophoneOpenError(f"指定输入设备无法打开：{label}；{detail}")
+    # A disconnected paired device can leave only its raw Bluetooth driver pins.
+    raw_bluetooth_only = all(info["_host_rank"] == _host_api_rank("wdm")
+                             and "bthhfenum.sys" in str(info["name"]).casefold()
+                             for info in candidates)
+    raise MicrophoneOpenError(f"指定输入设备无法打开：{label}；{detail}", unavailable=raw_bluetooth_only)

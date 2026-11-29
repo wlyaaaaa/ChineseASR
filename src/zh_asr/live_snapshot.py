@@ -40,24 +40,81 @@ def covered_ms(chunks):
 
 
 def dictation_history(log):
-    samples = []
+    samples, starts = [], []
+    checked = False
+    last_text = legacy_return = latest = None
+    device = "麦克风"
+    raw_bluetooth_attempts = []
+    opened = False
+    beijing = timezone(timedelta(hours=8))
     # The listener retains one rotated file. Read it first so a rollover cannot count the same file twice.
     for path in (log.with_suffix(".log.1"), log):
         try:
             lines = path.read_text(encoding="utf-8-sig").splitlines()
         except FileNotFoundError:
             continue
+        checked = True
         for line in lines:
-            match = re.search(r"model[^\n]*?operation=transcribe[^\n]*?seconds=([\d.]+)", line)
+            record = re.fullmatch(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}) \w+ (.*)", line)
+            if not record:
+                continue
+            timestamp, message = record.groups()
+            at = datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S,%f").astimezone(beijing)
+            match = re.fullmatch(r"dictation model operation=transcribe seconds=([\d.]+)(?: chars=(\d+))?", message)
             if match:
-                instant = datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f").replace(tzinfo=timezone(timedelta(hours=-7)))
-                samples.append((instant.astimezone(timezone(timedelta(hours=8))), float(match[1])))
-    if not samples:
+                samples.append(float(match[1]))
+                if match[2] is None:
+                    legacy_return = at
+            elif message.startswith("microphone open requested device="):
+                starts.append(at)
+                opened = False
+                latest = "最近一次启动还没有录音结果"
+                raw_bluetooth_attempts.clear()
+                device = "DJI Mic Mini " if message.endswith("device='DJI Mic Mini'") else "麦克风"
+            elif message.startswith("microphone open attempt "):
+                raw_bluetooth_attempts.append("bthhfenum.sys" in message and "Windows WDM-KS" in message)
+            elif message.startswith("microphone open failed"):
+                unavailable = message.endswith("(unavailable)") or (
+                    message == "microphone open failed" and raw_bluetooth_attempts and all(raw_bluetooth_attempts))
+                problem = "没有可用连接" if unavailable else "打不开"
+                latest = f"最近一次没录到：{device}{problem}"
+            elif message.startswith("microphone open timed out"):
+                latest = f"最近一次没录到：{device}打开超时"
+            elif message.startswith("microphone capture started"):
+                opened = True
+                latest = "最近一次已开麦，暂无新的出字记录"
+            elif (message.startswith("microphone capture closing") and " samples=0 " in message
+                  and latest == "最近一次已开麦，暂无新的出字记录"):
+                latest = "最近一次没录到：开麦后没收到录音数据"
+            elif opened and message in {"dictation session failed", "dictation initialization failed"}:
+                latest = "最近一次听写故障：语音模型运行失败"
+            elif message == "dictation text insertion failed":
+                latest = "最近一次听写故障：已识别，但文字写入失败"
+            elif message == "dictation text available to copy; insertion temporarily unavailable":
+                latest = "最近一次已识别，暂时无法写入，可复制文字"
+            elif message == "dictation text inserted":
+                last_text, latest = at, "最近一次已出字"
+    if not checked:
         return None
-    through = max(at for at, _ in samples)
-    median = statistics.median(seconds for _, seconds in samples)
-    return dict(text=f"历史模型返回中位 {median:.3f} 秒；{len(samples)} 条；截至 {through:%m-%d %H:%M}",
-                median_seconds=median, samples=len(samples), through=through.isoformat())
+    through = last_text or legacy_return
+    newer_starts = sum(through is None or at > through for at in starts)
+    if last_text:
+        parts = [f"最近出字 {last_text:%m-%d %H:%M}"]
+    elif legacy_return:
+        parts = [f"最近模型返回 {legacy_return:%m-%d %H:%M}（旧日志未记是否出字）"]
+    elif not starts:
+        parts = ["留存日志里还没有启动听写的记录"]
+    else:
+        parts = ["留存日志里还没有出字记录"]
+    if through or starts:
+        parts.append(f"{'之后' if through else '共'}启动听写 {newer_starts} 次")
+    if latest and (newer_starts or "故障" in latest):
+        parts.append(latest)
+    median = statistics.median(samples) if samples else None
+    if median is not None:
+        parts.append(f"历史模型返回中位 {median:.3f} 秒（{len(samples)} 段）")
+    return dict(text="；".join(parts), scope="留存的桌面听写日志", median_seconds=median, samples=len(samples),
+                through=through.isoformat() if through else None)
 
 
 def collect(data_root, code_root):
@@ -169,11 +226,13 @@ def write_snapshot(data_root, code_root, output, owner_output, sources_output):
     metrics, receipts, size, owner, aliases = collect(data_root, code_root)
     jobs_at = metrics.pop("api_retained_jobs_at", None)
     previous, now = _json(output), datetime.now(timezone.utc).isoformat()
-    checked = {"models_bytes", "model_list", "cloud_unnamed",
+    checked = {"models_bytes", "model_list", "cloud_unnamed", "dictation_history",
                "local_missing_duration", "local_missing_duration_audio"}
     times = {key: previous.get("times", {}).get(key, now)
              if key not in checked and previous.get("metrics", {}).get(key) == value else now
              for key, value in metrics.items()}
+    if metrics["dictation_history"] is None:
+        times["dictation_history"] = None
     times["api_retained_jobs"] = (datetime.fromtimestamp(jobs_at, timezone.utc).isoformat()
                                   if type(jobs_at) in (int, float) else None)
     inventory = ("complete_audio", "local_complete", "cloud_complete", "overlap", "local_audio",
