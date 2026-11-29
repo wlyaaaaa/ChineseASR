@@ -479,8 +479,8 @@ class DictationController:
                     if not recording.open_timed_out:
                         device = recording.settings.input_device
                         name = f"选的麦克风 {device} " if device is not None else "Windows 默认麦克风"
-                        problem = "没有可用连接" if unavailable else "没能打开"
-                        recording.error = f"{name}{problem}。确认连接后再按 Win+H，要换麦就点小箭头。"
+                        problem, retry = ("没连上", "连上后") if unavailable else ("没能打开", "确认连接后")
+                        recording.error = f"{name}{problem}。{retry}点麦克风重试；要换别的麦，点小箭头。"
                     recording.cancelled.set()
                     recording.stopped.set()
                     self._close_capture(recording)
