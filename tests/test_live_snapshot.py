@@ -25,9 +25,9 @@ class DictationHistoryTests(unittest.TestCase):
                    "microphone open failed", "microphone capture closing cancelled=True samples=0 chunks=0")
         row = dictation_history(self.log)
         self.assertEqual(row["samples"], 1)
-        self.assertIn("旧日志未记是否出字", row["text"])
+        self.assertIn("那时的日志不记有没有出字", row["text"])
         self.assertIn("之后启动听写 1 次", row["text"])
-        self.assertIn("DJI Mic Mini 没有可用连接", row["text"])
+        self.assertIn("DJI Mic Mini 没连上", row["text"])
         self.assertNotIn("bthhfenum", row["text"])
 
     def test_empty_return_and_failed_insert_do_not_advance_confirmed_text(self):
@@ -38,5 +38,5 @@ class DictationHistoryTests(unittest.TestCase):
         row = dictation_history(self.log)
         self.assertIn("最近出字", row["text"])
         self.assertIn("之后启动听写 1 次", row["text"])
-        self.assertIn("文字写入失败", row["text"])
+        self.assertIn("没能打进输入框", row["text"])
         self.assertNotIn("private device name", row["text"])
