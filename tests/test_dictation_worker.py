@@ -23,6 +23,10 @@ def fake_engine(connection, settings):
                 connection.send({"ok": False, "kind": "gpu_conflict", "message": "busy",
                                  "owner": "chineseasr-cli", "reason": "gpu_lease_active"})
                 continue
+            if operation == settings.get("error"):
+                connection.send({"ok": False, "kind": "RuntimeError", "message": "deliberate failure",
+                                 "parked": operation == "warmup"})
+                continue
             if operation == "transcribe" and settings.get("crashes") is not None:
                 counter = settings["crashes"]
                 with counter.get_lock():
@@ -68,6 +72,16 @@ class DictationWorkerTests(unittest.TestCase):
         self.assertIsNone(engine.worker_pid)
         engine.load()
         self.assertNotEqual(engine.worker_pid, old_pid)
+
+    def test_reported_prewarm_error_keeps_responsive_model_after_parking(self):
+        engine = self.engine({"error": "warmup"})
+        engine.load()
+        pid = engine.worker_pid
+        with self.assertLogs("zh_asr.dictation", level="INFO") as logs:
+            engine.warmup()
+        self.assertTrue(any("model parked and retained" in line for line in logs.output))
+        self.assertEqual(engine.worker_pid, pid)
+        self.assertEqual(engine.transcribe("可以继续听写"), "可以继续听写")
 
     def test_shutdown_cancels_a_native_wait(self):
         cancelled = threading.Event()

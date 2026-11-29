@@ -330,6 +330,7 @@ class DictationController:
         self.recording: Recording | None = None
         self.initialization_failed = False
         self.model_ready = False
+        self.microphone_open_failed = False
         self.pending_start = False
         self.worker = threading.Thread(target=self._worker, name="dictation-asr", daemon=True)
         self.audio_worker = threading.Thread(target=self._audio_worker, name="dictation-audio", daemon=True)
@@ -382,6 +383,7 @@ class DictationController:
     def _begin_recording(self) -> None:
         if self.quit_event.is_set():
             return
+        self.microphone_open_failed = False
         recording = Recording(queue.Queue(),
                               threading.Event(), threading.Event(), settings=self.settings,
                               segmenter=None)
@@ -429,7 +431,7 @@ class DictationController:
         LOG.error("microphone open timed out; waiting for native call to return before cleanup")
 
     def _audio_worker(self) -> None:
-        from .dictation_audio import list_microphones, open_microphone
+        from .dictation_audio import MicrophoneOpenError, list_microphones, open_microphone
         while True:
             command = self.audio_commands.get()
             if command is None:
@@ -470,11 +472,15 @@ class DictationController:
                     LOG.info("microphone capture started sample_rate=%d", recording.input_sample_rate)
                     self.commands.put(recording)
                     self.host.post_to_ui(lambda r=recording: self._capture_started(r))
-                except Exception:
-                    LOG.exception("microphone open failed")
+                except Exception as error:
+                    unavailable = isinstance(error, MicrophoneOpenError) and error.unavailable
+                    LOG.exception("microphone open failed (%s)", "unavailable" if unavailable else "start")
                     self._cancel_microphone_open_timeout(recording)
                     if not recording.open_timed_out:
-                        recording.error = "请连接所选麦克风，或右键选择其他设备"
+                        device = recording.settings.input_device
+                        name = f"选的麦克风 {device} " if device is not None else "Windows 默认麦克风"
+                        problem = "没有可用连接" if unavailable else "没能打开"
+                        recording.error = f"{name}{problem}。确认连接后再按 Win+H，要换麦就点小箭头。"
                     recording.cancelled.set()
                     recording.stopped.set()
                     self._close_capture(recording)
@@ -618,7 +624,9 @@ class DictationController:
         self.recording = None
         self.host.set_busy(False)
         if recording.error:
-            self.host.show("暂时无法听写", recording.error, error=True)
+            self.microphone_open_failed = not recording.submitted
+            title = "麦克风没打开" if self.microphone_open_failed else "暂时无法听写"
+            self.host.show(title, recording.error, error=True)
         if self.pending_start and not self.quit_event.is_set():
             self.pending_start = False
             self._begin_recording()
@@ -639,6 +647,12 @@ class DictationController:
         self.audio_worker.join(timeout=3)
         self.host.close()
 
+    def _show_idle_model_status(self, title: str, detail: str) -> None:
+        def show() -> None:
+            if self.recording is None and not self.microphone_open_failed:
+                self.host.show(title, detail)
+        self.host.post_to_ui(show)
+
     def _worker(self) -> None:
         try:
             started = time.perf_counter()
@@ -655,13 +669,13 @@ class DictationController:
             if self.quit_event.is_set():
                 return
             try:
-                self.host.show("正在预热 GPU", "模型已加载，正在准备首次识别")
+                self._show_idle_model_status("正在预热 GPU", "模型已加载，正在准备首次识别")
                 self.engine.warmup()
             except GpuBrokerConflict:
                 pass
-            except DictationWorkerFailure:
-                LOG.warning("optional GPU prewarm timed out; recovering without repeating prewarm")
-                self.host.show("正在恢复模型", "预热未响应，重新载入后按需启用 GPU")
+            except DictationWorkerFailure as error:
+                LOG.warning("optional GPU prewarm failed; recovering without repeating prewarm: %s", error)
+                self._show_idle_model_status("正在恢复模型", "预热失败，重新载入后按需启用 GPU")
                 self.engine.load()
             except Exception:
                 LOG.exception("optional prewarm failed")
@@ -673,8 +687,7 @@ class DictationController:
                         LOG.exception("optional prewarm cleanup failed")
             LOG.info("ready engine=%s; idle weights in RAM", self.settings.engine)
             self.model_ready = True
-            if self.recording is None:
-                self.host.show("准备就绪", "快捷键唤出即可录音")
+            self._show_idle_model_status("准备就绪", "快捷键唤出即可录音")
             while not self.quit_event.is_set():
                 recording = self.commands.get()
                 if recording is None:
@@ -759,13 +772,17 @@ class DictationController:
             if recording.cancelled.is_set() or self.quit_event.is_set():
                 break
             if insertion_result is InsertionResult.TEMPORARILY_UNAVAILABLE:
+                LOG.info("dictation text available to copy; insertion temporarily unavailable")
                 self.host.show("等待输入位置", "请点击输入框继续；可从菜单复制最近文字",
                                recording=not recording.stopped.is_set())
             elif insertion_result is InsertionResult.FAILED:
+                LOG.error("dictation text insertion failed")
                 self.host.show("文字输入失败", "可从菜单复制最近文字；下一段将重新尝试", error=True,
                                recording=not recording.stopped.is_set())
-            elif not recording.stopped.is_set():
-                self.host.show("正在聆听", "点击麦克风或快捷键暂停", recording=True)
+            else:
+                LOG.info("dictation text inserted")
+                if not recording.stopped.is_set():
+                    self.host.show("正在聆听", "点击麦克风或快捷键暂停", recording=True)
         if recording.error:
             self.host.show("录音未能完整采集", recording.error, error=True)
         elif recording.cancelled.is_set():

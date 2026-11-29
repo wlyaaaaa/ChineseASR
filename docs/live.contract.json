@@ -244,18 +244,17 @@
     },
     {
       "id": "dictation_history",
-      "label": "历史听写模型返回用时",
+      "label": "Win+H 听写",
       "source": "asr.snapshot",
       "pointer": "/metrics/dictation_history",
-      "time": "/metrics/dictation_history/through",
+      "time": "/times/dictation_history",
       "mode": "live",
       "unit": "",
       "public": "rewrite",
       "stale_after": 604800,
-      "scope": "/scope",
+      "scope": "/metrics/dictation_history/scope",
       "public_pointer": "/metrics/dictation_history/text",
-      "public_time": "/metrics/dictation_history/through",
-      "public_scope": "/scope"
+      "public_time": "/times/dictation_history"
     },
     {
       "id": "cloud_undated",

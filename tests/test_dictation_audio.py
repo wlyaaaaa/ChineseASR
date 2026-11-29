@@ -131,12 +131,13 @@ class DictationAudioTests(unittest.TestCase):
         self.assertEqual(FakeStream.instances, [])
 
     def test_closes_stream_when_start_fails(self):
-        fake = FakeSoundDevice([device("DJI Mic Mini-FB7E6B", 49, 3)])
+        fake = FakeSoundDevice([device(r"@System32\drivers\bthhfenum.sys (DJI Mic Mini)", 49, 3)])
         FakeStream.fail_start = True
         with patch.object(dictation_audio, "sd", fake):
-            with self.assertRaisesRegex(dictation_audio.MicrophoneOpenError, "启动失败"):
+            with self.assertRaisesRegex(dictation_audio.MicrophoneOpenError, "启动失败") as raised:
                 dictation_audio.open_microphone(self.settings, self.callback)
 
+        self.assertTrue(raised.exception.unavailable)
         self.assertEqual(len(FakeStream.instances), 1)
         self.assertTrue(FakeStream.instances[0].closed)
 

@@ -69,8 +69,15 @@ def _engine_main(connection, settings) -> None:
                                  "owner": error.owner, "reason": error.reason,
                                  "message": str(error)})
             except Exception as error:
-                connection.send({"ok": False, "kind": type(error).__name__,
-                                 "message": str(error)[:600]})
+                failure = {"ok": False, "kind": type(error).__name__, "message": str(error)[:600]}
+                if operation == "warmup" and engine.wrapper is not None:
+                    try:
+                        engine.park()
+                    except Exception as cleanup_error:
+                        failure["message"] += f"; parking failed: {cleanup_error!s}"[:200]
+                    else:
+                        failure["parked"] = True
+                connection.send(failure)
     except (EOFError, BrokenPipeError, OSError):
         pass
     finally:
@@ -185,11 +192,15 @@ class ProcessDictationEngine:
             if response.get("kind") == "gpu_conflict":
                 raise GpuBrokerConflict(response["message"], owner=response["owner"], reason=response["reason"])
             message = f"{operation}: {response.get('kind')}: {response.get('message')}"
-            # A native/runtime failure must not poison every subsequent session.
+            if operation == "warmup" and response.get("parked"):
+                LOG.warning("optional GPU prewarm failed; model parked and retained: %s", message)
+                return None
             self._stop(timeout=reap_timeout)
             raise DictationWorkerFailure(message)
-        LOG.info("dictation model operation=%s seconds=%.3f", operation, time.monotonic() - started)
-        return response.get("value")
+        value = response.get("value")
+        detail = f" chars={len(value or '')}" if operation == "transcribe" else ""
+        LOG.info("dictation model operation=%s seconds=%.3f%s", operation, time.monotonic() - started, detail)
+        return value
 
     def activate_ready(self, *, timeout):
         return self._call("activate", timeout=timeout, allow_start=False)
