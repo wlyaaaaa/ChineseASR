@@ -69,6 +69,7 @@ class RetainedResultsTests(unittest.TestCase):
             output, owner, sources = [root / (name + ".json") for name in ("public", "owner", "sources")]
             metrics = dict.fromkeys(("complete_audio", "local_complete", "cloud_complete", "overlap", "local_audio",
                                      "local_receipts", "local_complete_receipts", "local_latest", "receipt_states"), 1)
+            metrics["dictation_history"] = None
             sample = (metrics, [], {"code_lines": 2}, {"metrics": {}, "artifacts": []}, {})
             times = [datetime(2026, 11, 16, hour, tzinfo=timezone.utc) for hour in (1, 2)]
             with patch("zh_asr.live_snapshot.collect", side_effect=lambda *args: json.loads(json.dumps(sample))), patch("zh_asr.live_snapshot.datetime") as clock:
