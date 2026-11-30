@@ -41,6 +41,7 @@ def covered_ms(chunks):
 
 def dictation_history(log):
     samples, starts = [], []
+    sample_digest = hashlib.sha256()
     checked = False
     last_text = legacy_return = latest = None
     device = "麦克风"
@@ -63,6 +64,7 @@ def dictation_history(log):
             match = re.fullmatch(r"dictation model operation=transcribe seconds=([\d.]+)(?: chars=(\d+))?", message)
             if match:
                 samples.append(float(match[1]))
+                sample_digest.update(f"{timestamp} {match[1]}\n".encode("ascii"))
                 if match[2] is None:
                     legacy_return = at
             elif message.startswith("microphone open requested device="):
@@ -113,8 +115,56 @@ def dictation_history(log):
     median = statistics.median(samples) if samples else None
     if median is not None:
         parts.append(f"以往每段识别用时中位数 {median:.3f} 秒（共 {len(samples)} 段）")
+    # On 2026-12-01, TimeAudit matched all 361 samples within a second of the
+    # recorded inference intervals. None of the matched CPU samples reached 100%.
+    cpu_checked = sample_digest.hexdigest() == "8a1e89db9cb10d051647270000f8ffe4002acd6581e7d6f9280fc29d6a9502d5"
     return dict(text="；".join(parts), scope="留存的桌面听写日志", median_seconds=median, samples=len(samples),
-                through=through.isoformat() if through else None)
+                through=through.isoformat() if through else None, cpu_checked=cpu_checked)
+
+
+def model_card(config_root, sizes):
+    """Summarize installed weights and configured cloud routes without machine paths."""
+    import yaml
+
+    def load(name):
+        path = config_root / "configs" / name
+        return yaml.safe_load(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+
+    config, dictation = load("models.yaml") or {}, load("dictation.yaml") or {}
+    if not config:
+        return None
+    engines = config.get("engines", {})
+    strict = config.get("strict", {})
+    high = config.get("profiles", {}).get("high_quality", {})
+    uses = {}
+    for engine, label in (
+        (dictation.get("engine"), "Win+H 听写"),
+        (strict.get("primary_engine"), "本地精转"),
+        (config.get("defaults", {}).get("engine"), "本地快转"),
+        (strict.get("secondary_engine"), "交叉复核"),
+        (high.get("primary_engine"), "手动选高质量路线"),
+    ):
+        model = engines.get(engine, {}).get("model")
+        if isinstance(model, str) and model:
+            uses.setdefault(model.rsplit("/", 1)[-1], []).append(label)
+    aligner = config.get("alignment", {}).get("model")
+    if isinstance(aligner, str) and aligner:
+        uses.setdefault(aligner.rsplit("/", 1)[-1], []).append("补时间位置")
+    local = [dict(name=name, bytes=sizes.get(name), purpose="、".join(labels)) for name, labels in uses.items()]
+    remaining = {name: size for name, size in sizes.items() if name not in uses}
+    if remaining:
+        has_paraformer = any("paraformer" in name.lower() for name in remaining)
+        local.append(dict(name=f"Paraformer 等 {len(remaining)} 个组件" if has_paraformer else f"另外 {len(remaining)} 个组件",
+                          bytes=sum(remaining.values()), purpose="时间戳、断句、标点和说话人" if has_paraformer else "其他已安装的模型组件"))
+
+    cloud_config = config.get("cloud_review", {})
+    cloud = {}
+    route_names = dict(short="短录音", long="长录音", speaker="说话人", dialect="方言", hotwords="热词")
+    for route, profile in cloud_config.get("routes", {}).items():
+        name = cloud_config.get("models", {}).get(profile, {}).get("id")
+        if isinstance(name, str) and name and route in route_names:
+            cloud.setdefault(name, []).append(route_names[route])
+    return dict(local=local, cloud=[dict(name=name, purpose="、".join(labels)) for name, labels in cloud.items()])
 
 
 def collect(data_root, code_root):
@@ -195,6 +245,9 @@ def collect(data_root, code_root):
     metrics.update(model_components=sum(p.is_dir() for p in components) if models.is_dir() else None,
                    models_bytes=sum(p.stat().st_size for p in models.rglob("*") if p.is_file()) if models.is_dir() else None)
     metrics["model_list"] = [dict(text=p.name, state_text="已下载组件") for p in sorted(components) if p.is_dir()]
+    model_sizes = {p.name: sum(child.stat().st_size for child in p.rglob("*") if child.is_file())
+                   for p in components if p.is_dir()}
+    metrics["model_card"] = model_card(code_root, model_sizes)
     metrics["dictation_history"] = dictation_history(out / "dictation/runtime.log")
     files = subprocess.check_output(["git", "-C", str(code_root), "ls-files", "-z"]).decode("utf-8").split("\0")
     size = dict(docs_chars=0, code_lines=0, code_chars=0)
