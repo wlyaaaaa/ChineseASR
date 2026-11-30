@@ -197,14 +197,18 @@ def collect(data_root, code_root):
     metrics["model_list"] = [dict(text=p.name, state_text="已下载组件") for p in sorted(components) if p.is_dir()]
     metrics["dictation_history"] = dictation_history(out / "dictation/runtime.log")
     files = subprocess.check_output(["git", "-C", str(code_root), "ls-files", "-z"]).decode("utf-8").split("\0")
-    size = dict(docs_chars=0, code_lines=0)
+    size = dict(docs_chars=0, code_lines=0, code_chars=0)
     for name in filter(None, files):
         path = code_root / name
         if path.suffix.lower() not in {".md", ".py", ".ps1", ".vbs", ".sh", ".gs"}:
             continue
         text = path.read_text(encoding="utf-8-sig")
-        size["docs_chars" if path.suffix.lower() == ".md" else "code_lines"] += (
-            sum(not c.isspace() for c in text) if path.suffix.lower() == ".md" else len(text.splitlines()))
+        characters = sum(not c.isspace() for c in text)
+        if path.suffix.lower() == ".md":
+            size["docs_chars"] += characters
+        else:
+            size["code_lines"] += len(text.splitlines())
+            size["code_chars"] += characters
     recent, named, artifacts, aliases = [], [], [], {"asr.transcripts": dict(path=str(out.resolve()), format="exists")}
     ordered = sorted(latest.values(), key=lambda r: datetime.fromisoformat(r["at"]).timestamp(), reverse=True)[:20]
     for index, row in enumerate(ordered, 1):
