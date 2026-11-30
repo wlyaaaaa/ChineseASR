@@ -545,7 +545,7 @@ benchmark 按文件 stem 匹配音频和 truth，写 `_manifest\manifest.json`�
 .\scripts\refresh-offline.ps1
 ```
 
-该入口串起 `export-lock.ps1`（导出两套锁）、`build-wheelhouse.ps1`（下载并构轮）、模型源/副本 SHA-256 比对、`verify-wheelhouse.ps1`（整包封存与回读）和 `install-offline.ps1`（新建 E 盘 Windows 虚拟环境与 E 盘 Ubuntu 虚拟磁盘内的 WSL 环境，`--no-index --find-links` 安装、`pip check`、项目 `doctor`、FireRed WSL 导入检查）。全部通过后才把候选目录切为 `offline\current`，旧版放回收站；失败保留旧版。没有定时刷新或后台服务。只改默认路线而未升级权重时也刷新清单，使模型集合与配置一致。临时目录若因回收站容量无法回收，入口会保留并报告路径。
+刷新、候选切换及失败保留方式按 [文件转写质量与模型维护](docs/quality-and-model-maintenance.md#模型安装与升级) 办理。
 
 恢复时先运行 `verify-wheelhouse.ps1` 核对清单，再用 `install-offline.ps1 -Venv <E盘新Windows虚拟环境> -RestoreModels -VerifyLinux -LinuxVenv /tmp/chineseasr-offline-<随机十六进制号>` 安装依赖并补回缺失模型/FireRed 源码；WSL `/tmp` 位于本机 E 盘的 Ubuntu 虚拟磁盘内。已有但哈希不同的模型不会被覆盖。项目源码须先从可信 Git 副本恢复。若原 `.venv` 已不存在，给两个入口传 `-HostPython <已恢复的同版本 Python 3.11 路径>`；Ubuntu/WSL 的 Python 3.12 也须先可用。此验收检查依赖、配置和源码导入，不替代真实 GPU 推理、个人录音准确率或更换电脑后的完整恢复验收。
 
