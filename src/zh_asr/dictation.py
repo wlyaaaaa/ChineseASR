@@ -805,6 +805,24 @@ def configure_logging() -> None:
     LOG.addHandler(handler)
 
 
+def _in_ai_child_session() -> bool:
+    """The logon task also fires for the computer MCP's AI background desktop, a
+    loopback RDP session (client name = this computer) logged off after use."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    import winreg
+    session = ctypes.c_ulong()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)) or not session.value:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"Volatile Environment\{session.value}") as key:
+            client = winreg.QueryValueEx(key, "CLIENTNAME")[0]
+    except OSError:
+        return False
+    return bool(client) and client.casefold() == os.environ.get("COMPUTERNAME", "").casefold()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="ChineseASR Windows Win+H dictation")
     parser.add_argument("--config", type=Path)
@@ -823,6 +841,8 @@ def main(argv=None) -> int:
     if args.list_devices:
         import sounddevice as sd
         print(sd.query_devices())
+        return 0
+    if _in_ai_child_session():
         return 0
     settings = DictationSettings.load(args.config).with_preferences()
     # pythonw has no console streams. Dependencies must not crash writing progress.
