@@ -263,19 +263,27 @@ def collect(data_root, code_root):
             size["code_lines"] += len(text.splitlines())
             size["code_chars"] += characters
     recent, named, artifacts, aliases = [], [], [], {"asr.transcripts": dict(path=str(out.resolve()), format="exists")}
-    ordered = sorted(latest.values(), key=lambda r: datetime.fromisoformat(r["at"]).timestamp(), reverse=True)[:20]
-    for index, row in enumerate(ordered, 1):
+    now = datetime.now(timezone.utc)
+    ordered = sorted(((datetime.fromisoformat(r["at"]), r) for r in latest.values()),
+                     key=lambda item: item[0], reverse=True)
+    available = [(at, row) for at, row in ordered if row["transcript"]]
+    month = [(at, row) for at, row in available if now-timedelta(days=30) <= at <= now]
+    totals = dict(total=len(available), count_30d=len(month),
+                  count_7d=sum(at >= now-timedelta(days=7) for at, _ in month))
+    for index, (_, row) in enumerate(ordered[:20], 1):
         route = "云端" if row["route"] == "cloud" else "本地"
         duration = f"{row['duration_seconds']:g} 秒" if row["duration_seconds"] is not None else "时长未记录"
         record = dict(at=row["at"], route=row["route"], duration_seconds=row["duration_seconds"], state_text="留存正文完整")
         recent.append(dict(record, text=f"稿件 {index:02d} · {route} · {duration}"))
         named.append(dict(record, text=row["source_name"]))
-        path = row["transcript"]
-        if path and path.is_file():
-            artifacts.append(dict(at=row["at"], kind="transcript", title=f"{row['source_name']} · {route} · {duration}",
-                                  status="completed", public="owner", open=dict(source="asr.transcripts", path=path.relative_to(out).as_posix())))
+    for _, row in month[:500]:
+        route = "云端" if row["route"] == "cloud" else "本地"
+        duration = f"{row['duration_seconds']:g} 秒" if row["duration_seconds"] is not None else "时长未记录"
+        artifacts.append(dict(at=row["at"], kind="transcript", title=f"{row['source_name']} · {route} · {duration}",
+                              status="completed", public="owner",
+                              open=dict(source="asr.transcripts", path=row["transcript"].relative_to(out).as_posix())))
     metrics["recent"] = recent
-    return metrics, receipt_rows, size, dict(metrics=dict(recent_named=named), artifacts=artifacts), aliases
+    return metrics, receipt_rows, size, dict(metrics=dict(recent_named=named), artifacts=artifacts, artifact_totals=totals), aliases
 
 
 def write_snapshot(data_root, code_root, output, owner_output, sources_output):
@@ -301,7 +309,7 @@ def write_snapshot(data_root, code_root, output, owner_output, sources_output):
                   times=times, receipt_records=receipts, size=size, artifacts=[])
     public["at"] = previous.get("at", now) if all(previous.get(k) == v for k, v in public.items()
                                                 if k not in {"at", "checked_at", "times"}) else now
-    owner.update(v=1, at=public["at"], scope="同原音合并后的最近二十份留存完整正文；文件名和正文仅本人")
+    owner.update(v=1, at=public["at"], scope="同原音合并后的完整正文；成品只列近30天、最多500份；文件名和正文仅本人")
     for path, payload in ((output, public), (owner_output, owner)):
         if _json(path) != payload:
             write_json_atomic(path, payload, newline="\n")
