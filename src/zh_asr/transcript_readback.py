@@ -94,7 +94,12 @@ def read_transcript_readback(
     jobs = list(payload["jobs"])
     retained = _read_file_job_snapshot(snapshot, requested_hash)
     lookup_scope["retained_file_job_found"] = retained is not None
-    if retained is not None and not any(job.get("job_id") == retained["job_id"] for job in jobs if isinstance(job, Mapping)):
+    # A failed API finalization can coexist with a completed, verified local
+    # bundle recovered under the same ID. Keep the failure and inspect both.
+    if retained is not None and not any(
+        job.get("job_id") == retained["job_id"] and job.get("status") != "failed"
+        for job in jobs if isinstance(job, Mapping)
+    ):
         jobs.append(retained)
     lookup_scope["jobs_examined"] = len(jobs)
     valid_candidates: list[dict[str, Any]] = []
