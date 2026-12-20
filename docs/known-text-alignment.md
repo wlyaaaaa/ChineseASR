@@ -7,7 +7,11 @@
 .\.venv\Scripts\python.exe -X utf8 -B -m zh_asr align C:\Input\voice.mp3 --text-file C:\Input\voice.txt --output C:\Output\aligned.json --timeout-sec 300
 ```
 
-`alignment-info` 只读配置和路径，不加载模型；当前模型与版本仍由 configs/models.yaml 和模型锁管理，不在调用方复制模型清单。`align` 默认 cuda:0，需要普通登录用户环境及既有 Broker；CPU 显式选择 `--device cpu`，同样有子进程超时与回收。
+`alignment-info` 只读配置和路径，不加载模型。当前模型和版本由 configs/models.yaml 和模型锁管理。`align` 默认使用 cuda:0，需要普通登录用户环境及既有 Broker。显式选择 `--device cpu` 时同样有子进程超时与回收，Windows 下只读映射已校验的模型权重，减少加载时的内存占用。
+
+已有云稿只有分块时间时，先用 `transcript-readback` 核对原音哈希和 `artifact.raw_artifact_role=cloud_result`。将返回的 `segments` 按顺序直接拼接各段的 `text`，不加分隔符，去掉首尾空白，写到临时 UTF-8 文案。用上面的 `align` 命令加 `--device cpu`，输出设为同一云稿 `artifact.raw_json.path` 旁的 `*.result.alignment.json`，例如 PowerShell 的 `[IO.Path]::ChangeExtension($raw, 'alignment.json')`。完成后清掉临时文案，保留对齐结果。
+
+再按原音哈希回读。原音、全文、字词覆盖和时间范围均匹配时，返回按原稿标点分句的时间，`artifact.alignment` 指向本地时间文件。最后一帧按实际音长截断。缺少或无法核对的结果仍返回云分块，不覆盖云稿。
 
 输入是单个音频与 UTF-8 文案文件。先在临时目录转换 PCM，再核验模型、对齐结果的覆盖和时间范围，最后重新读取原音频/文案哈希，完整成功才原子替换输出。取消、超时、缺模型、输入变化和覆盖不完整都不覆盖上一份成功结果。调用方不应把输出路径设为任一原件。
 

@@ -1,7 +1,11 @@
 """Pinned, on-demand forced alignment. Timing is not lexical truth."""
 from __future__ import annotations
 import gc
+import json
 import math
+import mmap
+import re
+import sys
 from pathlib import Path
 import wave
 from typing import Any
@@ -27,6 +31,29 @@ def validate_items(items: list[dict[str, Any]], duration_ms: int) -> None:
 def audio_duration_ms(audio: Path) -> int:
     with wave.open(str(audio), "rb") as handle:
         return round(handle.getnframes() * 1000 / handle.getframerate())
+
+
+def _cpu_aligner(directory, dtype):
+    """Read the verified inference weights without Windows' full copy-on-write commit."""
+    import torch
+    from qwen_asr.inference import qwen3_forced_aligner as q
+    with (directory / "model.safetensors").open("rb") as f:
+        buf = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+    offset = 8 + int.from_bytes(buf[:8], "little")
+    state = {}
+    for name, spec in json.loads(buf[8:offset]).items():
+        if name == "__metadata__":
+            continue
+        if spec["dtype"] != "BF16":
+            raise ValueError("Expected pinned BF16 aligner weights")
+        start, end = spec["data_offsets"]
+        state[name] = torch.frombuffer(buf, dtype=torch.bfloat16, count=(end-start)//2,
+                                      offset=offset+start).view(spec["shape"])
+    config = q.Qwen3ASRConfig.from_pretrained(directory, local_files_only=True)
+    model = q.Qwen3ASRForConditionalGeneration.from_pretrained(None, config=config, state_dict=state,
+        dtype=dtype, device_map="cpu", local_files_only=True)
+    processor = q.Qwen3ASRProcessor.from_pretrained(directory, fix_mistral_regex=True, local_files_only=True)
+    return q.Qwen3ForcedAligner(model, processor, q.Qwen3ForceAlignProcessor())
 
 
 def align_many(
@@ -68,8 +95,8 @@ def align_many(
             import torch
             from qwen_asr import Qwen3ForcedAligner
             dtype = getattr(torch, str(options.get("dtype", "bfloat16")))
-            model = Qwen3ForcedAligner.from_pretrained(str(directory), dtype=dtype,
-                device_map=device, local_files_only=True)
+            model = (_cpu_aligner(directory, dtype) if device == "cpu" and sys.platform == "win32" else
+                     Qwen3ForcedAligner.from_pretrained(str(directory), dtype=dtype, device_map=device, local_files_only=True))
             configure_qwen_audio_attention(model)
             for index in valid:
                 audio, _, _ = jobs[index]
@@ -82,6 +109,13 @@ def align_many(
                     items = [{"text": token.text, "start_ms": round(token.start_time * 1000),
                               "end_ms": round(token.end_time * 1000)} for token in aligned[0]]
                     validate_items(items, result["duration_ms"])
+                    # Restore a decimal point stripped by Qwen only for identical digits at this offset.
+                    source, offset = normalize_comparison(result["text"]), 0
+                    for item in items:
+                        number = re.compile(r"\d+\.\d+").match(source, offset)
+                        if number and number[0].replace(".", "") == item["text"]:
+                            item["text"] = number[0]
+                        offset += len(normalize_comparison(item["text"]))
                     aligned_text = "".join(item["text"] for item in items)
                     result.update(status="succeeded", items=items, model_identity=identity,
                         exact_text_coverage=normalize_comparison(aligned_text) == normalize_comparison(result["text"]))

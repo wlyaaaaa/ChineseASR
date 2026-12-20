@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .audio_outcome import validate_objective_result
-from .result_writer import extract_segments
+from .result_writer import extract_segments, text_sha256
 from .sentence_alignment import sentence_alignment_failures
+from .text_comparison import normalize_comparison
 
 
 READBACK_SCHEMA = "chinese-asr.transcript-readback.v1"
@@ -551,13 +552,14 @@ def _inspect_cloud_result_candidate(
             "chunks": chunk_metadata,
         },
     }
+    aligned = _aligned_sentences(result_path.with_suffix(".alignment.json"), requested_hash, segments, artifact)
     return (
         {
             "job_id": job_id,
             "engine": model,
-            "segments": segments,
-            "total_segments": len(chunks),
-            "timed_segments": len(segments),
+            "segments": aligned or segments,
+            "total_segments": len(aligned or chunks),
+            "timed_segments": len(aligned or segments),
             "quality": {
                 "status": "unknown",
                 "basis": "cloud_result_not_accuracy_certified",
@@ -567,7 +569,7 @@ def _inspect_cloud_result_candidate(
             "evidence_status": "not_applicable",
             "objective_outcome": "indeterminate",
             "artifact": artifact,
-            "selection_reason": (
+            "selection_reason": "Cloud transcript with local known-text alignment." if aligned else (
                 "Selected a retained cloud result whose declared source hash matches the requested audio; "
                 "its ranges are cloud chunks, not sentence timestamps, and cloud provenance is not an accuracy preference."
             ),
@@ -575,6 +577,41 @@ def _inspect_cloud_result_candidate(
         True,
         "",
     )
+
+
+def _aligned_sentences(path, digest, chunks, artifact):
+    """Keep the cloud text; only borrow timing bound to this exact text and audio."""
+    try:
+        raw = path.read_bytes()
+        data = json.loads(raw)
+        text = "".join(s["text"] for s in chunks).strip()
+        if (data["schema"] != "zh_asr.alignment-entry.v1" or data["status"] != "succeeded"
+                or data["audio_sha256"] != digest or data["text_sha256"] != text_sha256(text)
+                or data["exact_text_coverage"] is not True):
+            return
+        words, sentences, index, previous = data["words"], [], 0, 0
+        limit = round(data["duration_seconds"] * 1000)
+        for part in re.findall(r"[^，。！？；\n]+[，。！？；\n]*", text):
+            target, matched, first = normalize_comparison(part), "", index
+            while len(matched) < len(target):
+                word = words[index]
+                start, end = round(word["start"] * 1000), round(word["end"] * 1000)
+                if not previous <= start <= end <= limit + 100:
+                    return
+                matched += normalize_comparison(word["word"])
+                previous, index = min(end, limit), index + 1
+            if matched != target or first == index:
+                return
+            start = round(words[first]["start"] * 1000)
+            if start >= previous:
+                return
+            sentences.append(dict(text=part, start_ms=start, end_ms=previous, speaker=None,
+                                  timestamp_granularity="sentence", raw_path=f"$.words[{first}:{index}]"))
+        if index == len(words) and sentences:
+            artifact["alignment"] = dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
+            return sentences
+    except (OSError, ValueError, TypeError, IndexError, KeyError, OverflowError):
+        return
 
 
 def _normalize_cloud_chunks(

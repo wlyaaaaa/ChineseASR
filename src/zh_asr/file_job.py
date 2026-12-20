@@ -217,6 +217,9 @@ def _saved_success(state: dict) -> bool:
     artifact = state.get("artifact", {})
     refs = [ref for ref in artifact.values() if isinstance(ref, dict) and ref.get("sha256")]
     try:
+        if (state.get("route") == "cloud" and not artifact.get("alignment")
+                and Path(artifact["raw_json"]["path"]).with_suffix(".alignment.json").is_file()):
+            return False  # Pick up newly aligned timestamps through validated readback.
         transcript = artifact.get("transcript", {}).get("path")
         return bool(refs) and (not transcript or Path(transcript).is_file()) and all(
             Path(ref["path"]).stat().st_size == ref["size_bytes"]

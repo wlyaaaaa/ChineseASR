@@ -195,7 +195,7 @@ cd <repo-root>
 并在 `gap.code` 给出原因，不猜测时间。仍在处理的任务会返回其 ID，应继续该任务而非重复提交。重复源哈希按时间段可用性、证据、质量、覆盖和段数确定性取优，任务新旧
 本身不被当作质量证明。Paraformer 的 `sentence_info` 是当前明确支持的逐句时间和匿名说话人结构，句子文字与逐字时间戳对不上的结果以 `sentence_timestamps_misaligned` 拒收；其他引擎只有
 在 raw 结构明确提供有效时间段时才会被回读。云结果只在 schema、用途、成功状态、原音哈希和每块范围都一致时可回读；其范围的
-`timestamp_granularity=chunk`，不是句级时间戳，`quality.status=unknown`，且云端成功不构成逐字准确性或说话人归属证明。
+`timestamp_granularity=chunk`，只能定位到分块。有原稿、需要按句回听时，可用[本地文案对齐](docs/known-text-alignment.md)补时间。回读确认原音、全文和时间均匹配后，自动返回 `timestamp_granularity=sentence` 和 `artifact.alignment`。原云稿的 `quality.status=unknown` 和覆盖说明保留，时间对齐不证明逐字准确或说话人身份。
 
 固定端到端 smoke：
 
