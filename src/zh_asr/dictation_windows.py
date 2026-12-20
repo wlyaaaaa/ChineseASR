@@ -998,13 +998,16 @@ class WindowsHost:
     def __exit__(self, *_args: object) -> None:
         self.close()
 
-    def show(self, status: str, detail: str = "", recording: bool = False, error: bool = False) -> None:
-        """Update panel content from any thread without reopening a hidden panel."""
+    def show(self, status: str, detail: str = "", recording: bool | None = False, error: bool = False) -> None:
+        """Update the panel. Pass recording=None for notices unrelated to capture."""
 
         with self._lock:
+            if recording is not None:
+                self._recording = bool(recording)
+            elif self._recording:
+                detail = f"录音仍在继续。{detail}"
             self._status = str(status)
             self._detail = str(detail)
-            self._recording = bool(recording)
             self._error = bool(error)
         self._events.put("refresh")
 
@@ -1037,10 +1040,10 @@ class WindowsHost:
 
         with self._lock:
             self._shortcut_released = bool(released)
-            self._suppress_h = False
         self.show(
             "Win+H、Ctrl+Win+H 已交还系统" if released else "Win+H、Ctrl+Win+H 已由中文听写接管",
             "可从托盘随时切换",
+            recording=None,
         )
 
     def _is_own_window(self, hwnd: int) -> bool:
@@ -1072,7 +1075,7 @@ class WindowsHost:
         if not foreground or self._is_own_window(foreground):
             return InsertionResult.TEMPORARILY_UNAVAILABLE
         root = self._api.get_root_window(foreground)
-        focus = self._api.get_focus_window(foreground) or foreground
+        focus = self._api.get_focus_window(foreground)
         if not root or not focus or (cancelled is not None and cancelled.is_set()):
             return InsertionResult.TEMPORARILY_UNAVAILABLE
         return (InsertionResult.INSERTED if self._api.send_unicode_text(text)
@@ -1440,6 +1443,8 @@ class WindowsHost:
         with self._lock:
             status, detail, error, active = self._status, self._detail, self._error, self._recording
         if error:
+            if active:
+                return f"正在录音 · {status[:24]}"
             if "麦克风" in detail:
                 return "麦克风不可用 · 右键切换"
             if "输入位置" in status:
@@ -1576,7 +1581,7 @@ class WindowsHost:
         try:
             self.on_device_change(value)
         except Exception:
-            self.show("切换麦克风失败", "可重新选择设备", error=True)
+            self.show("切换麦克风失败", "可重新选择设备", recording=None, error=True)
 
     def _refresh_microphone_menu_ui(self) -> None:
         with self._lock:
@@ -1766,22 +1771,21 @@ class WindowsHost:
                 return False
 
             if event.vk_code == _VK_H:
+                # Finish a consumed press even if Win is released before H.
+                if self._suppress_h:
+                    if up:
+                        self._suppress_h = False
+                    return down or up
                 if self._shortcut_released:
                     return False
                 if down and self._win_keys and not self._alt_keys and not self._shift_keys:
-                    if not self._suppress_h:
-                        self._suppress_h = True
-                        # H is swallowed, so mark the Win gesture with a private,
-                        # non-text virtual key.  Win-up still reaches Windows, which
-                        # avoids leaving later ordinary keys in a stuck Win state.
-                        try:
-                            self._api.send_menu_mask()
-                        except Exception:
-                            pass
-                        self._events.put("toggle")
-                    return True
-                if up and self._suppress_h:
-                    self._suppress_h = False
+                    self._suppress_h = True
+                    # Mark the gesture without swallowing Win-up or producing text.
+                    try:
+                        self._api.send_menu_mask()
+                    except Exception:
+                        pass
+                    self._events.put("toggle")
                     return True
 
             if event.vk_code == _VK_ESCAPE and self._busy:
@@ -1831,7 +1835,7 @@ class WindowsHost:
             try:
                 callback()
             except Exception:
-                self.show("界面更新失败", "可继续使用托盘快捷键", error=True)
+                self.show("界面更新失败", "可继续使用托盘快捷键", recording=None, error=True)
 
     def _dispatch_pending_events(self) -> None:
         while True:
@@ -1872,7 +1876,7 @@ class WindowsHost:
         try:
             callback()
         except Exception:
-            self.show(failure_status, "可从托盘退出后重试", error=True)
+            self.show(failure_status, "可从托盘退出后重试", recording=None, error=True)
             if close_on_error:
                 self.close()
 
@@ -1886,9 +1890,9 @@ class WindowsHost:
             self._root.clipboard_clear()
             self._root.clipboard_append(text)
             self._root.update()
-            self.show("已复制识别文字", "可粘贴到任意输入框")
+            self.show("已复制识别文字", "可粘贴到任意输入框", recording=None)
         except Exception:
-            self.show("无法复制文字", "请在托盘重试", error=True)
+            self.show("无法复制文字", "请在托盘重试", recording=None, error=True)
 
     def _render_overlay(self) -> None:
         if self._topology_initialized:
@@ -1992,7 +1996,7 @@ class WindowsHost:
         except Exception:
             self._tray = None
             self._tray_thread = None
-            self.show("托盘图标不可用", "Win+H 或 Ctrl+Win+H 仍可开始或停止听写", error=True)
+            self.show("托盘图标不可用", "Win+H 或 Ctrl+Win+H 仍可开始或停止听写", recording=None, error=True)
 
     def _build_pystray_icon(self) -> object:
         import pystray

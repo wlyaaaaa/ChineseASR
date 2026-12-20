@@ -348,12 +348,12 @@ class DictationController:
             return
         if self.initialization_failed:
             if self.worker.is_alive():
-                self.host.show("模型正在清理", "旧进程退出后点击麦克风重试", error=True)
+                self.host.show("模型正在清理", "旧进程退出后点击麦克风重试", recording=None, error=True)
                 return
             self.initialization_failed = False
             self.model_ready = False
             self.worker = threading.Thread(target=self._worker, name="dictation-asr", daemon=True)
-            self.host.show("正在恢复模型", "已重新启动独立模型进程，无需重启电脑")
+            self.host.show("正在恢复模型", "已重新启动独立模型进程，无需重启电脑", recording=None)
             self.worker.start()
         if self.recording is not None:
             if self.recording.open_timed_out:
@@ -663,7 +663,7 @@ class DictationController:
                 except DictationWorkerFailure:
                     if attempt or self.quit_event.is_set():
                         raise
-                    self.host.show("正在恢复模型", "首次加载未响应，已重建模型进程重试")
+                    self.host.show("正在恢复模型", "首次加载未响应，已重建模型进程重试", recording=None)
             LOG.info("model loaded seconds=%.3f; worker_pid=%s", time.perf_counter() - started,
                      getattr(self.engine, "worker_pid", None))
             if self.quit_event.is_set():
