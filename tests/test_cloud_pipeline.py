@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +11,7 @@ import uuid
 import wave
 import yaml
 
+from cloud_fixture import CUTOFF, write_cloud_config
 from zh_asr.cloud_review import (auto_cloud_status, finalize_cloud_result,
     prepare_cloud_request, CloudReviewError, _split_prepared_wav,
     load_cloud_config, pause_cloud)
@@ -18,7 +19,6 @@ from zh_asr.transcript_readback import _inspect_cloud_result_candidate
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / "configs" / "models.yaml"
 
 
 def _wav(path: Path, *, stereo: bool = False, frames: int = 1600) -> None:
@@ -38,6 +38,7 @@ class CloudPipelineTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+        self.config_path = write_cloud_config(self.base)
         self.root = self.base / "outputs" / "cloud-jobs"
         self.root.mkdir(parents=True)
         self.audio = self.base / "voice.wav"
@@ -60,14 +61,14 @@ class CloudPipelineTests(unittest.TestCase):
 
     def test_prepared_chunks_and_protocol_are_in_root_and_configurable(self) -> None:
         intent = self.intent(model_profile="message", hotwords={"田家庵": 3})
-        prepared = prepare_cloud_request(intent, self.root, CONFIG)
+        prepared = prepare_cloud_request(intent, self.root, self.config_path)
         self.assertEqual("ready", prepared["status"])
         self.assertEqual("websocket", prepared["protocol"])
         request = json.loads(Path(prepared["request_path"]).read_text(encoding="utf-8"))
         self.assertEqual("qwen-audio-3.1-asr-flash-message", request["model"])
         self.assertEqual({"田家庵": 3}, request["parameters"]["vocabulary"])
         self.assertEqual("pcm", request["parameters"]["format"])
-        self.assertEqual("2026-12-21T00:00:00+08:00", request["send_before_utc"])
+        self.assertEqual(CUTOFF.isoformat(), request["send_before_utc"])
         self.assertTrue(all(Path(item["path"]).resolve().is_relative_to(self.root.resolve())
                             for item in request["chunks"]))
         self.assertEqual(1, len(request["chunks"]))
@@ -75,13 +76,13 @@ class CloudPipelineTests(unittest.TestCase):
     def test_cloud_first_transcribes_without_local_job_and_reads_back(self) -> None:
         intent = self.intent(purpose="transcription", cloud_first=True,
                              local_out_dir=None, model_profile="short")
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         request = json.loads(Path(ready["request_path"]).read_text(encoding="utf-8"))
         self.assertEqual("transcription", request["purpose"])
         self.assertFalse(request["important_only"])
         self.assertTrue(request["automatic_review"])
         self.assertTrue(request["cloud_first"])
-        self.assertEqual("2026-12-21T00:00:00+08:00", request["send_before_utc"])
+        self.assertEqual(CUTOFF.isoformat(), request["send_before_utc"])
         binding = request["chunks"][0]
         provider = self.root / (ready["job_id"] + ".provider.json")
         provider.write_text(json.dumps({"schema": "zh_asr.dashscope_transport_result.v1",
@@ -90,7 +91,7 @@ class CloudPipelineTests(unittest.TestCase):
             "cloud_upload_performed": True, "source_audio_sha256": request["source_audio_sha256"],
             "chunks": [{**binding, "provider_request_id": "fixture-request",
                 "raw_response": {"output": {"text": "直接转写"}}}]}), encoding="utf-8")
-        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         self.assertEqual("chineseasr.qwen-audio3-transcription-result.v1", final["schema"])
         self.assertEqual("直接转写", final["text"])
         self.assertEqual("", final["local_text"])
@@ -101,16 +102,15 @@ class CloudPipelineTests(unittest.TestCase):
         self.assertEqual("transcription", candidate["artifact"]["mode"])
 
     def test_cloud_first_respects_expiry_manual_and_provider_stops(self) -> None:
-        config = load_cloud_config(CONFIG)
+        config = load_cloud_config(self.config_path)
         for reason in ("free_period_expired", "manual_pause", "free_quota_exhausted"):
             with self.subTest(reason=reason):
                 state = self.root / (reason + ".state.json")
                 if reason != "free_period_expired":
                     pause_cloud(state, config, reason=reason, provider_error=reason, model="fixture")
                 intent = self.intent(purpose="transcription", cloud_first=True, local_out_dir=None)
-                now = datetime.fromisoformat("2026-12-21T00:00:00+08:00" if
-                    reason == "free_period_expired" else "2026-11-03T09:00:00+08:00")
-                result = prepare_cloud_request(intent, self.root, CONFIG, state_path=state, now=now)
+                now = CUTOFF if reason == "free_period_expired" else CUTOFF - timedelta(seconds=1)
+                result = prepare_cloud_request(intent, self.root, self.config_path, state_path=state, now=now)
                 self.assertEqual("skipped", result["status"])
                 self.assertEqual(reason, result["pause_reason"])
                 self.assertFalse(result["cloud_upload_performed"])
@@ -119,14 +119,14 @@ class CloudPipelineTests(unittest.TestCase):
     def test_cloud_first_important_keeps_evidence_purpose_without_local_result(self) -> None:
         intent = self.intent(purpose="important_evidence", importance="important",
                              cloud_first=True, local_out_dir=None)
-        self.assertEqual("ready", prepare_cloud_request(intent, self.root, CONFIG)["status"])
-        final = finalize_cloud_result(intent, self.root, broker_error="fixture", config_path=CONFIG)
+        self.assertEqual("ready", prepare_cloud_request(intent, self.root, self.config_path)["status"])
+        final = finalize_cloud_result(intent, self.root, broker_error="fixture", config_path=self.config_path)
         self.assertEqual("chineseasr.qwen-audio3-important-result.v1", final["schema"])
         self.assertTrue(final["important_only"])
         legacy = self.intent(purpose="important_evidence", importance="important")
-        self.assertEqual("ready", prepare_cloud_request(legacy, self.root, CONFIG)["status"])
+        self.assertEqual("ready", prepare_cloud_request(legacy, self.root, self.config_path)["status"])
         with self.assertRaises(CloudReviewError):
-            prepare_cloud_request(self.intent(local_out_dir=None), self.root, CONFIG)
+            prepare_cloud_request(self.intent(local_out_dir=None), self.root, self.config_path)
 
     def test_cloud_first_script_accepts_no_local_result_and_rejects_quality_purpose(self) -> None:
         scripts = self.base / "scripts"
@@ -160,8 +160,8 @@ class CloudPipelineTests(unittest.TestCase):
 
     def test_automatic_expiry_skips_and_writes_plain_reason(self) -> None:
         intent = self.intent()
-        result = prepare_cloud_request(intent, self.root, CONFIG,
-            now=datetime.fromisoformat("2026-12-21T00:00:00+08:00"))
+        result = prepare_cloud_request(intent, self.root, self.config_path,
+            now=CUTOFF)
         self.assertEqual("skipped", result["status"])
         self.assertEqual("free_period_expired", result["pause_reason"])
         self.assertFalse(list(self.root.glob("*.pending.json")))
@@ -171,15 +171,15 @@ class CloudPipelineTests(unittest.TestCase):
 
     def test_explicit_expired_upload_is_allowed_and_marked_billable(self) -> None:
         intent = self.intent(automatic_review=False, model_profile="short")
-        result = prepare_cloud_request(intent, self.root, CONFIG,
-            now=datetime.fromisoformat("2026-12-21T01:00:00+08:00"))
+        result = prepare_cloud_request(intent, self.root, self.config_path,
+            now=CUTOFF + timedelta(hours=1))
         self.assertEqual("ready", result["status"])
         self.assertIn("可能计费", result["billing_warning"])
         request = json.loads(Path(result["request_path"]).read_text(encoding="utf-8"))
         self.assertIsNone(request["send_before_utc"])
         self.assertIn("可能计费", request["billing_warning"])
         projected = finalize_cloud_result(intent, self.root,
-            broker_error="fixture_broker_unavailable", config_path=CONFIG)
+            broker_error="fixture_broker_unavailable", config_path=self.config_path)
         self.assertIn("可能计费", projected["billing_warning"])
         self.assertIn("可能计费", json.loads((self.local / "cloud.review.json").read_text(
             encoding="utf-8"))["billing_warning"])
@@ -188,7 +188,7 @@ class CloudPipelineTests(unittest.TestCase):
         stereo = self.base / "stereo.wav"
         _wav(stereo, stereo=True)
         intent = self.intent(audio_path=str(stereo), channel_index=1)
-        prepared = prepare_cloud_request(intent, self.root, CONFIG)
+        prepared = prepare_cloud_request(intent, self.root, self.config_path)
         request = json.loads(Path(prepared["request_path"]).read_text(encoding="utf-8"))
         with wave.open(request["chunks"][0]["path"], "rb") as chunk:
             self.assertEqual(1, chunk.getnchannels())
@@ -230,25 +230,25 @@ class CloudPipelineTests(unittest.TestCase):
 
     def test_resume_keeps_original_request_and_parameter_changes_start_new_job(self) -> None:
         original = self.intent()
-        ready = prepare_cloud_request(original, self.root, CONFIG)
+        ready = prepare_cloud_request(original, self.root, self.config_path)
         pending = Path(ready["request_path"])
         payload = pending.read_bytes()
         pending.replace(pending.with_name(ready["job_id"] + ".unclaimed.json"))
         retry = self.intent()
-        resumed = prepare_cloud_request(retry, self.root, CONFIG)
+        resumed = prepare_cloud_request(retry, self.root, self.config_path)
         self.assertEqual(ready["job_id"], resumed["job_id"])
         self.assertEqual(payload, Path(resumed["request_path"]).read_bytes())
         self.assertFalse(retry.exists())
         changed = self.intent(overlap_sec=0)
-        fresh = prepare_cloud_request(changed, self.root, CONFIG)
+        fresh = prepare_cloud_request(changed, self.root, self.config_path)
         self.assertNotEqual(ready["job_id"], fresh["job_id"])
         with self.assertRaisesRegex(CloudReviewError, "resume_job_not_compatible"):
-            prepare_cloud_request(changed, self.root, CONFIG, resume_job_id=ready["job_id"])
+            prepare_cloud_request(changed, self.root, self.config_path, resume_job_id=ready["job_id"])
 
     def test_vendor_no_words_preserves_other_chunks_and_failed_intermediates(self) -> None:
         _wav(self.audio, frames=16000 * 14)
         intent = self.intent(chunk_sec=8, overlap_sec=1)
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         document = json.loads(intent.read_text(encoding="utf-8"))
         provider = self.root / (ready["job_id"] + ".provider.json")
         body = {"schema": "passwordcenter.vendor-result.v1", "vendor": "qwen",
@@ -261,13 +261,13 @@ class CloudPipelineTests(unittest.TestCase):
         pending.replace(pending.with_name(ready["job_id"] + ".unclaimed.json"))
         body["provider_error_message"] = "network_failure"
         provider.write_text(json.dumps(body), encoding="utf-8")
-        failed = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+        failed = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         work = self.root / (ready["job_id"] + ".work")
         self.assertEqual("failed", failed["status"])
         self.assertTrue(work.is_dir())
         body["provider_error_message"] = "ASR_RESPONSE_HAVE_NO_WORDS"
         provider.write_text(json.dumps(body), encoding="utf-8")
-        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         self.assertEqual("succeeded", final["status"])
         self.assertEqual("已有文字", final["text"])
         self.assertEqual("no_speech", final["chunks"][-1]["status"])
@@ -276,29 +276,29 @@ class CloudPipelineTests(unittest.TestCase):
         self.assertTrue(self.audio.is_file())
         self.assertEqual("已有文字", (self.root / (ready["job_id"] + ".transcript.txt")).read_text(encoding="utf-8").strip())
         self.audio.unlink()
-        restored = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+        restored = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         self.assertEqual("已有文字", restored["text"])
 
     def test_explicit_resume_after_expiry_updates_warning_without_changing_request(self) -> None:
         intent = self.intent(automatic_review=False, model_profile="short")
-        ready = prepare_cloud_request(intent, self.root, CONFIG,
-            now=datetime.fromisoformat("2026-10-20T00:00:00+08:00"))
+        ready = prepare_cloud_request(intent, self.root, self.config_path,
+            now=CUTOFF - timedelta(days=1))
         payload = Path(ready["request_path"]).read_bytes()
         retry = self.intent(automatic_review=False, model_profile="short")
-        resumed = prepare_cloud_request(retry, self.root, CONFIG,
-            now=datetime.fromisoformat("2026-12-22T00:00:00+08:00"))
+        resumed = prepare_cloud_request(retry, self.root, self.config_path,
+            now=CUTOFF + timedelta(days=1))
         self.assertEqual(ready["job_id"], resumed["job_id"])
         self.assertEqual(payload, Path(resumed["request_path"]).read_bytes())
         result = finalize_cloud_result(intent, self.root,
-            broker_error="fixture_broker_unavailable", config_path=CONFIG)
+            broker_error="fixture_broker_unavailable", config_path=self.config_path)
         self.assertIn("可能计费", result["billing_warning"])
 
     def test_model_replacement_capabilities_come_from_config(self) -> None:
-        document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+        document = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
         short = document["cloud_review"]["models"]["short"]
         short["id"] = "future-provider-model_1.0"
         short["speaker_dialect_exclusive"] = False
-        temporary_config = self.base / "models.yaml"
+        temporary_config = self.base / "replacement.yaml"
         temporary_config.write_text(yaml.safe_dump(document, allow_unicode=True), encoding="utf-8")
         intent = self.intent(model_profile="short", speaker_diarization=True, keep_dialect=True)
         ready = prepare_cloud_request(intent, self.root, temporary_config)
@@ -312,7 +312,7 @@ class CloudPipelineTests(unittest.TestCase):
             "final_text": "[疑似]开发区", "primary_text": "开发区",
             "secondary_text": "高新区", "needs_review": True}, ensure_ascii=False), encoding="utf-8")
         intent = self.intent()
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         request = json.loads(Path(ready["request_path"]).read_text(encoding="utf-8"))
         item = request["chunks"][0]
         provider = self.root / (request["job_id"] + ".provider.json")
@@ -327,7 +327,7 @@ class CloudPipelineTests(unittest.TestCase):
                 "raw_response": {"output": {"text": "高新区"}},
                 "usage": {"total_tokens": 7}}]}, ensure_ascii=False), encoding="utf-8")
         result = finalize_cloud_result(intent, self.root, provider_path=provider,
-                                       config_path=CONFIG)
+                                       config_path=self.config_path)
         self.assertEqual("succeeded", result["status"])
         self.assertEqual("高新区", result["text"])
         self.assertEqual(200, result["http_status"])
@@ -344,7 +344,7 @@ class CloudPipelineTests(unittest.TestCase):
 
     def test_generic_single_chunk_preserves_real_http_receipt(self) -> None:
         intent = self.intent()
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         document = json.loads(intent.read_text(encoding="utf-8"))
         provider = self.root / (ready["job_id"] + ".provider.json")
         provider.write_text(json.dumps({"schema": "passwordcenter.vendor-result.v1",
@@ -358,7 +358,7 @@ class CloudPipelineTests(unittest.TestCase):
             self.assertGreaterEqual(completed, before)
             self.assertLessEqual(completed, datetime.now().astimezone())
         before = datetime.now().astimezone()
-        result = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+        result = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         self.assertEqual(200, result["http_status"])
         self.assertEqual("actual-request", result["provider_request_id"])
         self.assertEqual(200, result["chunks"][0]["http_status"])
@@ -370,14 +370,14 @@ class CloudPipelineTests(unittest.TestCase):
             body["completed_utc"] = completed
             provider.write_text(json.dumps(body), encoding="utf-8")
             before = datetime.now().astimezone()
-            result = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+            result = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
             if completed: self.assertEqual(result["completed_utc"], completed)
             else: assert_current_completion(result, before)
 
     def test_multi_chunk_diagnostics_do_not_invent_job_transport_scalars(self) -> None:
         _wav(self.audio, frames=16000 * 12)
         intent = self.intent(chunk_sec=6, overlap_sec=0)
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         document = json.loads(intent.read_text(encoding="utf-8"))
         diagnostic = {"phase": "http_read", "exception_class": "TimeoutError",
                       "reason_class": None, "errno": None, "winerror": None,
@@ -398,7 +398,7 @@ class CloudPipelineTests(unittest.TestCase):
                 "http_status": 200, "provider_request_id": "not-a-job-id",
                 "transport_diagnostic": diagnostic, "first_failure": first,
                 "results": chunks}), encoding="utf-8")
-            result = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+            result = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
             self.assertIsNone(result["http_status"])
             self.assertIsNone(result["provider_request_id"])
             self.assertTrue(result["outcome_unknown"])
@@ -414,7 +414,7 @@ class CloudPipelineTests(unittest.TestCase):
         _wav(self.audio, frames=16000 * 12)
         for profile in ("short", "message"):
             intent = self.intent(model_profile=profile, chunk_sec=6, overlap_sec=0)
-            ready = prepare_cloud_request(intent, self.root, CONFIG)
+            ready = prepare_cloud_request(intent, self.root, self.config_path)
             document = json.loads(intent.read_text(encoding="utf-8"))
             provider = self.root / (ready["job_id"] + ".provider.json")
             chunks = [{**binding, "id": str(binding["index"]), "http_status": 200,
@@ -435,7 +435,7 @@ class CloudPipelineTests(unittest.TestCase):
                                          "chunks": chunks})
                     provider.write_text(json.dumps(body), encoding="utf-8")
                     final = finalize_cloud_result(intent, self.root, provider_path=provider,
-                                                  config_path=CONFIG)
+                                                  config_path=self.config_path)
                     self.assertEqual("failed", final["status"])
                     self.assertEqual("cloud_transcript_empty", final["error_code"])
                     sidecar = json.loads((self.local / "cloud.review.json").read_text(encoding="utf-8"))
@@ -446,7 +446,7 @@ class CloudPipelineTests(unittest.TestCase):
 
     def test_finalizer_pauses_on_provider_quota_error(self) -> None:
         intent = self.intent()
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         request = json.loads(Path(ready["request_path"]).read_text(encoding="utf-8"))
         provider = self.root / (request["job_id"] + ".provider.json")
         provider.write_text(json.dumps({"schema": "zh_asr.dashscope_transport_result.v1",
@@ -456,14 +456,14 @@ class CloudPipelineTests(unittest.TestCase):
             "provider_error_code": "AllocationQuota.FreeTierOnly", "chunks": []}), encoding="utf-8")
         state = self.root / "auto-cloud-state.json"
         result = finalize_cloud_result(intent, self.root, provider_path=provider,
-            state_path=state, config_path=CONFIG)
+            state_path=state, config_path=self.config_path)
         self.assertEqual("free_quota_exhausted", result["pause_reason"])
         self.assertEqual("paused", auto_cloud_status(state,
-            __import__("zh_asr.cloud_review", fromlist=["load_cloud_config"]).load_cloud_config(CONFIG))["status"])
+            load_cloud_config(self.config_path))["status"])
 
     def test_finalizer_rejects_wrong_model_and_chunk_identity(self) -> None:
         intent = self.intent()
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         request = json.loads(Path(ready["request_path"]).read_text(encoding="utf-8"))
         expected = request["chunks"][0]
         provider = self.root / (request["job_id"] + ".provider.json")
@@ -476,16 +476,16 @@ class CloudPipelineTests(unittest.TestCase):
             "provider_request_id": "fake", "raw_response": {"output": {"text": "文本"}}}]}
         provider.write_text(json.dumps(body), encoding="utf-8")
         with self.assertRaises(CloudReviewError):
-            finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+            finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         body["model"] = request["model"]
         body["chunks"][0]["audio_sha256"] = "0" * 64
         provider.write_text(json.dumps(body), encoding="utf-8")
         with self.assertRaises(CloudReviewError):
-            finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+            finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
 
     def test_websocket_raw_events_become_separate_local_candidate(self) -> None:
         intent = self.intent(model_profile="message")
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         request = json.loads(Path(ready["request_path"]).read_text(encoding="utf-8"))
         chunk = request["chunks"][0]
         task_id = request["operations"][0]["event_bindings"][0]["value"]
@@ -502,7 +502,7 @@ class CloudPipelineTests(unittest.TestCase):
                 "usage": {"total_tokens": 4}}]}, ensure_ascii=False), encoding="utf-8")
         original_provider = provider.read_bytes()
         self.audio.unlink()  # Retained responses recover without reading the source or sending again.
-        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         self.assertEqual("succeeded", final["status"])
         self.assertEqual("第一句", final["text"])
         self.assertEqual(4, final["chunks"][0]["usage"]["total_tokens"])
@@ -520,7 +520,7 @@ class CloudPipelineTests(unittest.TestCase):
             elif defect == "no_finish": events.pop()
             else: events.append(events[-1])
             provider.write_text(json.dumps(body), encoding="utf-8")
-            invalid = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+            invalid = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
             candidate, _, rejected = _inspect_cloud_result_candidate(Path(invalid["result_path"]), request["source_audio_sha256"])
             self.assertIsNone(candidate, defect)
             self.assertEqual(rejected, "cloud_result_chunks_invalid", defect)
@@ -528,7 +528,7 @@ class CloudPipelineTests(unittest.TestCase):
     def test_websocket_usage_prefers_final_task_and_sums_one_snapshot_per_chunk(self) -> None:
         _wav(self.audio, frames=16000 * 12)
         intent = self.intent(model_profile="message", chunk_sec=6, overlap_sec=0)
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         request = json.loads(Path(ready["request_path"]).read_text(encoding="utf-8"))
         self.assertEqual(2, len(request["chunks"]))
         first_early = {"duration": 1, "input_tokens": 30,
@@ -567,7 +567,7 @@ class CloudPipelineTests(unittest.TestCase):
             "cloud_upload_performed": True,
             "source_audio_sha256": request["source_audio_sha256"], "chunks": chunks}
         provider.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
-        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         self.assertEqual(first_final, final["chunks"][0]["usage"])
         self.assertEqual(second_last, final["chunks"][1]["usage"])
         self.assertEqual({"duration": 2, "input_tokens": 150,
@@ -580,13 +580,13 @@ class CloudPipelineTests(unittest.TestCase):
             event["payload"].pop("usage", None)
         provider.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
         incomplete = finalize_cloud_result(intent, self.root, provider_path=provider,
-                                           config_path=CONFIG)
+                                           config_path=self.config_path)
         self.assertIsNone(incomplete["chunks"][1]["usage"])
         self.assertIsNone(incomplete["usage"])
 
     def test_websocket_usage_from_task_finished_without_intermediate_usage(self) -> None:
         intent = self.intent(model_profile="message")
-        ready = prepare_cloud_request(intent, self.root, CONFIG)
+        ready = prepare_cloud_request(intent, self.root, self.config_path)
         request = json.loads(Path(ready["request_path"]).read_text(encoding="utf-8"))
         binding = request["chunks"][0]
         usage = {"duration": 1, "input_tokens": 42,
@@ -605,7 +605,7 @@ class CloudPipelineTests(unittest.TestCase):
                             "sentence_end": True, "text": "一句话"}}}},
                     {"header": {"event": "task-finished"},
                      "payload": {"usage": usage}}]}]}, ensure_ascii=False), encoding="utf-8")
-        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=CONFIG)
+        final = finalize_cloud_result(intent, self.root, provider_path=provider, config_path=self.config_path)
         self.assertEqual(usage, final["chunks"][0]["usage"])
         self.assertEqual(usage, final["usage"])
 
@@ -616,12 +616,12 @@ class CloudPipelineTests(unittest.TestCase):
                      "file_job._access_open=lambda:True;"
                      "sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')")
         prepare = subprocess.run([sys.executable, "-c", bootstrap, str(script), "prepare", "--root",
-            str(self.root), "--intent", str(intent), "--config", str(CONFIG)],
+            str(self.root), "--intent", str(intent), "--config", str(self.config_path)],
             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(0, prepare.returncode, prepare.stderr)
         self.assertEqual("ready", json.loads(prepare.stdout)["status"])
         final = subprocess.run([sys.executable, str(script), "finalize", "--root",
-            str(self.root), "--intent", str(intent), "--config", str(CONFIG),
+            str(self.root), "--intent", str(intent), "--config", str(self.config_path),
             "--broker-error", "secret_broker_target_failed"], cwd=ROOT,
             capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(0, final.returncode, final.stderr)

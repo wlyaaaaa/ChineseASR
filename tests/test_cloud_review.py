@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import subprocess
@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 
+from cloud_fixture import CUTOFF, write_cloud_config
 from zh_asr.cloud_review import (
     auto_cloud_status, compare_text, load_cloud_config, local_review_signals,
     free_period_expired, pause_cloud, pause_cloud_manually, public_cloud_status,
@@ -23,7 +24,8 @@ class CloudReviewTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.config = load_cloud_config(ROOT / "configs" / "models.yaml")
+        self.config_path = write_cloud_config(self.root)
+        self.config = load_cloud_config(self.config_path)
 
     def test_public_cloud_status_states_and_latest_automatic_result(self) -> None:
         state = self.root / "auto-cloud-state.json"
@@ -41,14 +43,14 @@ class CloudReviewTests(unittest.TestCase):
         automatic = public_cloud_status(state, self.config, now=now)
         self.assertEqual(automatic["state"], "auto")
         self.assertEqual({key: automatic[key] for key in expected}, expected)
-        self.assertEqual(automatic["free_until"], "2026-12-21T00:00:00+08:00")
+        self.assertEqual(automatic["free_until"], CUTOFF.isoformat())
         self.assertNotIn("DO_NOT_EMIT", json.dumps(automatic))
 
         pause_cloud_manually(state, self.config, reason="DO_NOT_EMIT")
         self.assertEqual(public_cloud_status(state, self.config, now=now)["state"], "paused")
         resume_cloud(state, self.config)
         self.assertEqual(public_cloud_status(state, self.config,
-            now=datetime.fromisoformat("2026-12-21T00:00:00+08:00"))["state"], "expired")
+            now=CUTOFF)["state"], "expired")
         pause_cloud(state, self.config, reason="free_quota_exhausted",
                     provider_error="DO_NOT_EMIT", model="DO_NOT_EMIT")
         stopped = public_cloud_status(state, self.config, now=now)
@@ -113,7 +115,7 @@ class CloudReviewTests(unittest.TestCase):
         new_model = dict(self.config)
         new_model["models"] = dict(self.config["models"], next={
             "id": "qwen-audio-next", "api": "http",
-            "free_until": "2027-01-01T00:00:00+08:00", "max_chunk_sec": 120})
+            "free_until": (CUTOFF + timedelta(days=1)).isoformat(), "max_chunk_sec": 120})
         new_model["routes"] = dict(self.config["routes"], short="next")
         self.assertEqual("running", auto_cloud_status(path, new_model)["status"])
         resume_cloud(path, self.config)
@@ -126,7 +128,8 @@ class CloudReviewTests(unittest.TestCase):
         command = [sys.executable, str(ROOT / "scripts" / "cloud-review-state.py")]
 
         def run(action: str, *extra: str) -> dict:
-            result = subprocess.run(command + [action, "--state", str(state), *extra],
+            result = subprocess.run(command + [action, "--state", str(state),
+                                    "--config", str(self.config_path), *extra],
                                     capture_output=True, text=True, check=True)
             return json.loads(result.stdout)
 
@@ -135,7 +138,7 @@ class CloudReviewTests(unittest.TestCase):
         self.assertEqual("manual_pause", paused["reason"])
         self.assertEqual("本次暂缓", paused["manual_reason"])
         self.assertEqual("", paused["failure_reason"])
-        self.assertEqual("2026-12-21T00:00:00+08:00", paused["free_until"])
+        self.assertEqual(CUTOFF.isoformat(), paused["free_until"])
         self.assertEqual(2, len(paused["model_free_until"]))
         changed = dict(self.config, credit_cycle="new-grant")
         self.assertEqual("manual_pause", auto_cloud_status(state, changed)["reason"])
@@ -158,12 +161,12 @@ class CloudReviewTests(unittest.TestCase):
     def test_free_period_cutoffs_are_timezone_aware_and_exclusive(self) -> None:
         short = self.config["models"]["short"]
         self.assertFalse(free_period_expired(short,
-            now=datetime.fromisoformat("2026-12-20T23:59:59+08:00")))
+            now=CUTOFF - timedelta(seconds=1)))
         self.assertTrue(free_period_expired(short,
-            now=datetime.fromisoformat("2026-12-21T00:00:00+08:00")))
+            now=CUTOFF))
         self.assertEqual("free_period_expired", auto_cloud_status(
             self.root / "missing.json", self.config,
-            now=datetime.fromisoformat("2026-12-21T00:00:00+08:00"))["reason"])
+            now=CUTOFF)["reason"])
 
     def test_provider_error_categories_pause_only_as_requested(self) -> None:
         self.assertEqual("free_quota_exhausted", stopping_error("AllocationQuota.FreeTierOnly"))
