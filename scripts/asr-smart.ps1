@@ -103,8 +103,8 @@ function Start-AsrApi {
   )
   Start-Process -FilePath $Python -ArgumentList $Args -WorkingDirectory $Root -WindowStyle Hidden | Out-Null
 
-  $Deadline = (Get-Date).AddSeconds($StartupTimeoutSec)
-  while ((Get-Date) -lt $Deadline) {
+  $StartupWait = [Diagnostics.Stopwatch]::StartNew()
+  while ($StartupWait.Elapsed.TotalSeconds -lt $StartupTimeoutSec) {
     if (Test-AsrApi) {
       return
     }
@@ -161,8 +161,8 @@ if ($CacheDir) {
 $Submit = Invoke-AsrApi -Method 'POST' -Uri "$BaseUrl/jobs/transcribe" -Body $Payload
 $StatusUri = "$BaseUrl/jobs/$($Submit.job.job_id)"
 $Status = $Submit
-$Deadline = (Get-Date).AddSeconds($WaitSec)
-while ((Get-Date) -lt $Deadline) {
+$JobWait = [Diagnostics.Stopwatch]::StartNew()
+while ($JobWait.Elapsed.TotalSeconds -lt $WaitSec) {
   $Job = $Status.job
   if ($Job.status -in @('succeeded', 'failed', 'blocked', 'canceled')) {
     break
