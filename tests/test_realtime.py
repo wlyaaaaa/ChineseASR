@@ -116,12 +116,16 @@ class RealtimeTests(unittest.TestCase):
                                         load_timeout=15)
         self.addCleanup(engine.dispose)
         engine.load()
-        started = time.monotonic()
         with patch.object(engine, "load", side_effect=AssertionError("unexpected reload")):
-            with self.assertRaises(DictationWorkerFailure):
-                engine.transcribe_ready("原文", timeout=0.05)
-        self.assertLess(time.monotonic() - started, 0.5)
+            with self.assertRaisesRegex(DictationWorkerFailure, "timed out"):
+                started = time.monotonic()
+                try:
+                    engine.transcribe_ready("原文", timeout=0.05)
+                finally:
+                    elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.5)
         self.assertFalse(engine.is_ready)
+        self.assertIsNone(engine.worker_pid)
 
     def test_shared_deadline_cannot_return_partial_success_or_reload(self):
         path = self.wav(40)

@@ -122,8 +122,10 @@ def qwen_runtime_identity(
     )
     actual_version = require_runtime_version(distribution, required_version)
     model_dir = resolve_qwen_model_dir(repository, cache_dir)
+    cache = (spec.options or {}).get("_weight_cache")
     receipt = verify_model_receipt(
         model_dir,
+        weight_cache=(cache, repr(spec)) if isinstance(cache, Path) else None,
         repository=repository,
         revision=revision,
         required_files=QWEN_MODEL_FILES,
@@ -258,6 +260,7 @@ def verify_model_receipt(
     repository: str,
     revision: str,
     required_files: Iterable[RequiredModelFile],
+    weight_cache: tuple[Path, str] | None = None,
 ) -> VerifiedModelReceipt:
     expected_repository = _required_text(repository, "repository")
     expected_revision = _required_text(revision, "revision")
@@ -341,7 +344,7 @@ def verify_model_receipt(
                 f"expected {expected.sha256}, got {parsed.sha256}."
             )
 
-    _verify_required_artifacts(root, expected_files)
+    _verify_required_artifacts(root, expected_files, weight_cache)
     return VerifiedModelReceipt(
         path=receipt_path,
         repository=expected_repository,
@@ -448,6 +451,7 @@ def _verify_created_utc(value: Any) -> None:
 def _verify_required_artifacts(
     model_dir: Path,
     required_files: tuple[RequiredModelFile, ...],
+    weight_cache: tuple[Path, str] | None = None,
 ) -> tuple[Path, tuple[RequiredModelFile, ...]]:
     root = Path(model_dir).resolve(strict=True)
     canonical_files = _validate_required_file_contract(required_files)
@@ -471,7 +475,11 @@ def _verify_required_artifacts(
                 f"Qwen model artifact size mismatch for {record.path}: "
                 f"expected {record.bytes}, got {actual_bytes}."
             )
-        actual_sha256 = _sha256_file(resolved)
+        if weight_cache and os.name == "nt" and resolved.suffix == ".safetensors":
+            from .dictation_cache import verify_weight
+            actual_sha256 = verify_weight(resolved, record.sha256, *weight_cache, _sha256_file)
+        else:
+            actual_sha256 = _sha256_file(resolved)
         if actual_sha256 != record.sha256:
             raise RuntimeError(
                 f"Qwen model artifact SHA-256 mismatch for {record.path}: "

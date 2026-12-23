@@ -1450,6 +1450,8 @@ class WindowsHost:
             if "输入位置" in status:
                 return "输入位置已变 · 右键复制"
             return status[:24]
+        if status in {"正在准备模型", "正在恢复模型", "等待 GPU"}:
+            return f"正在录音 · {status}" if active else status
         return "正在录音 · 单击暂停" if active else "单击录音 · 右键选麦克风"
 
     def _show_tooltip(self, panel: _OverlayPanel | None = None) -> None:

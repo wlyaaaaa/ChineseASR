@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,7 +23,9 @@ class RetainedResultsTests(unittest.TestCase):
                 stream.write("2026-11-25 12:05:08,000 INFO dictation model operation=transcribe seconds=2.7\n")
             both = dictation_history(log)
             self.assertEqual((both["samples"], both["median_seconds"]), (2, 2.0))
-            self.assertEqual(both["through"], "2026-11-26T03:05:08+08:00")
+            # The listener writes local wall time, while the snapshot reports Beijing time.
+            latest = datetime(2026, 11, 25, 12, 5, 8).astimezone(timezone(timedelta(hours=8)))
+            self.assertEqual(both["through"], latest.isoformat())
 
     def test_batch_uses_latest_complete_once_per_original_with_real_timezones(self):
         with tempfile.TemporaryDirectory() as folder:

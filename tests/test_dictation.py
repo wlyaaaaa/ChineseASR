@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import unittest
@@ -90,6 +91,48 @@ def recording_with_chunks(count=2):
 
 
 class DictationTests(unittest.TestCase):
+    def test_idle_worker_loads_only_for_recordings_and_reloads_after_expiry(self):
+        host = FakeHost()
+        engine = FakeEngine(["一", "二", "三"])
+        released = threading.Event()
+        calls = []
+        engine.load = lambda: calls.append("load")
+        engine.park = lambda: calls.append("park")
+        engine.dispose = released.set
+        controller = DictationController(host, DictationSettings(idle_unload_seconds=0.5), engine)
+        controller.worker.start()
+        try:
+            for index in range(3):
+                recording = recording_with_chunks(1)
+                controller.commands.put(recording)
+                self.assertTrue(recording.recognition_finished.wait(3))
+                if index == 1:
+                    self.assertTrue(released.wait(3))
+            self.assertEqual(calls, ["load", "park", "park", "load", "park"])
+            self.assertEqual([text for text, _ in host.insertions], ["一", "二", "三"])
+        finally:
+            controller.commands.put(None)
+            controller.worker.join(3)
+
+    @unittest.skipUnless(os.name == "nt", "Windows file change tracking")
+    def test_weight_cache_rechecks_config_and_same_size_edit_with_restored_mtime(self):
+        from zh_asr.dictation_cache import verify_weight
+        from zh_asr.qwen_identity import _sha256_file
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            weight = root / "sample.safetensors"
+            weight.write_bytes(b"good")
+            expected = _sha256_file(weight)
+            def check(config, digest=_sha256_file):
+                return verify_weight(weight, expected, root, config, digest)
+            self.assertEqual(check("a"), expected)
+            self.assertEqual(check("a", lambda _: self.fail("unnecessary rehash")), expected)
+            self.assertNotEqual(check("b", lambda _: "changed"), expected)
+            stat = weight.stat()
+            weight.write_bytes(b"edit")
+            os.utime(weight, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertNotEqual(check("a"), expected)
+
     def test_capture_does_not_claim_ready_while_model_is_still_loading(self):
         host = FakeHost()
         controller = DictationController(host, DictationSettings(), FakeEngine([]))

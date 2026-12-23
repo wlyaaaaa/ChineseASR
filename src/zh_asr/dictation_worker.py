@@ -57,7 +57,9 @@ def _engine_main(connection, settings) -> None:
             try:
                 if operation == "transcribe":
                     value = engine.transcribe(argument)
-                elif operation in {"load", "activate", "warmup", "park", "dispose"}:
+                elif operation == "load":
+                    value = engine.load(desktop=argument)
+                elif operation in {"activate", "warmup", "park", "dispose"}:
                     value = getattr(engine, operation)()
                 else:
                     raise ValueError("Unknown dictation engine operation")
@@ -95,8 +97,9 @@ class ProcessDictationEngine:
     in the filesystem. Inference may be retried once before returning any text.
     """
     def __init__(self, settings, *, cancel_event=None, load_timeout=600.0,
-                 operation_timeout=60.0, warmup_timeout=40.0, worker_target=None):
+                 operation_timeout=60.0, warmup_timeout=40.0, worker_target=None, desktop=False):
         self.settings = settings
+        self.desktop = desktop
         self.cancel_event = cancel_event or threading.Event()
         self.load_timeout = load_timeout
         self.operation_timeout = operation_timeout
@@ -216,7 +219,7 @@ class ProcessDictationEngine:
         self._stop(timeout=timeout)
 
     def load(self):
-        result = self._call("load", timeout=self.load_timeout)
+        result = self._call("load", self.desktop, timeout=self.load_timeout)
         self._loaded = True
         return result
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 import json
 import logging
 from logging.handlers import RotatingFileHandler
-from math import gcd
+from math import gcd, isfinite
 import os
 from pathlib import Path
 import queue
@@ -43,6 +43,7 @@ class DictationSettings:
     input_device: str | int | None = None
     hotwords: str = ""
     panel_monitor_ids: list[str] | None = None
+    idle_unload_seconds: float = 1200
 
     def with_preferences(self) -> "DictationSettings":
         try:
@@ -67,6 +68,10 @@ class DictationSettings:
             raise ValueError("min_speech_ms must be between 60 and 1000.")
         if not 3 <= settings.max_chunk_sec <= 30:
             raise ValueError("max_chunk_sec must be between 3 and 30.")
+        idle = settings.idle_unload_seconds
+        if (type(idle) not in (float, int) or not isfinite(idle)
+                or not 0 < idle <= threading.TIMEOUT_MAX):
+            raise ValueError("idle_unload_seconds must be a positive timer interval.")
         if settings.panel_monitor_ids is not None:
             if (not isinstance(settings.panel_monitor_ids, list)
                     or not settings.panel_monitor_ids
@@ -189,7 +194,7 @@ class QwenDictationEngine:
         self.wrapper = None
         self.lease: GpuBrokerLease | None = None
 
-    def load(self) -> None:
+    def load(self, *, desktop=False) -> None:
         if self.wrapper is not None:
             return
         from .adapters import get_adapter
@@ -201,6 +206,8 @@ class QwenDictationEngine:
         options = dict(spec.options or {})
         options.update(context=self.settings.hotwords,
                        max_inference_batch_size=1, max_new_tokens=384)
+        if desktop and os.name == "nt":
+            options["_weight_cache"] = project_root() / "outputs" / "dictation"
         spec = replace(spec, options=options)
         self.wrapper = get_adapter(spec.adapter).build_model(
             spec, "cpu", prepare_model_env(), config.model_aliases)
@@ -324,19 +331,17 @@ class DictationController:
         self.host = host
         self.settings = settings
         self.quit_event = threading.Event()
-        self.engine = engine or ProcessDictationEngine(settings, cancel_event=self.quit_event)
+        self.engine = engine or ProcessDictationEngine(settings, cancel_event=self.quit_event, desktop=True)
         self.commands: queue.Queue = queue.Queue()
         self.audio_commands: queue.Queue = queue.Queue()
         self.recording: Recording | None = None
-        self.initialization_failed = False
         self.model_ready = False
-        self.microphone_open_failed = False
         self.pending_start = False
         self.worker = threading.Thread(target=self._worker, name="dictation-asr", daemon=True)
         self.audio_worker = threading.Thread(target=self._audio_worker, name="dictation-audio", daemon=True)
 
     def start(self) -> None:
-        self.host.show("正在准备模型", "可以先录音，准备完成后自动转写")
+        self.host.show("准备就绪", "按快捷键开始录音，首次使用时加载模型")
         self.audio_worker.start()
         self.audio_commands.put(("devices", False))
         self.worker.start()
@@ -346,15 +351,6 @@ class DictationController:
         self.host.open_panel()
         if self.quit_event.is_set():
             return
-        if self.initialization_failed:
-            if self.worker.is_alive():
-                self.host.show("模型正在清理", "旧进程退出后点击麦克风重试", recording=None, error=True)
-                return
-            self.initialization_failed = False
-            self.model_ready = False
-            self.worker = threading.Thread(target=self._worker, name="dictation-asr", daemon=True)
-            self.host.show("正在恢复模型", "已重新启动独立模型进程，无需重启电脑", recording=None)
-            self.worker.start()
         if self.recording is not None:
             if self.recording.open_timed_out:
                 self.pending_start = False
@@ -383,7 +379,6 @@ class DictationController:
     def _begin_recording(self) -> None:
         if self.quit_event.is_set():
             return
-        self.microphone_open_failed = False
         recording = Recording(queue.Queue(),
                               threading.Event(), threading.Event(), settings=self.settings,
                               segmenter=None)
@@ -586,8 +581,8 @@ class DictationController:
             "microphone capture stopped cancelled=%s samples=%d chunks=%d",
             recording.cancelled.is_set(), recording.captured_samples, recording.submitted_chunks,
         )
-        if not self.model_ready and not self.initialization_failed:
-            self.host.show("正在准备模型", "录音已暂停，模型仍在准备")
+        if not self.model_ready and recording.submitted and not cancel:
+            self.host.show("正在准备模型", "录音已暂停，加载完成后自动转写")
         else:
             self.host.show("已暂停", "点击麦克风或快捷键继续")
 
@@ -624,8 +619,7 @@ class DictationController:
         self.recording = None
         self.host.set_busy(False)
         if recording.error:
-            self.microphone_open_failed = not recording.submitted
-            title = "麦克风没打开" if self.microphone_open_failed else "暂时无法听写"
+            title = "麦克风没打开" if not recording.submitted else "暂时无法听写"
             self.host.show(title, recording.error, error=True)
         if self.pending_start and not self.quit_event.is_set():
             self.pending_start = False
@@ -647,74 +641,67 @@ class DictationController:
         self.audio_worker.join(timeout=3)
         self.host.close()
 
-    def _show_idle_model_status(self, title: str, detail: str) -> None:
-        def show() -> None:
-            if self.recording is None and not self.microphone_open_failed:
-                self.host.show(title, detail)
-        self.host.post_to_ui(show)
+    def _load_model(self) -> None:
+        started = time.perf_counter()
+        for attempt in range(2):
+            try:
+                self.engine.load()
+                break
+            except DictationWorkerFailure:
+                if attempt or self.quit_event.is_set():
+                    raise
+                self.host.show("正在恢复模型", "录音留在内存，正在重试加载", recording=None)
+        LOG.info("model loaded seconds=%.3f; worker_pid=%s", time.perf_counter() - started,
+                 getattr(self.engine, "worker_pid", None))
+        self.model_ready = True
 
     def _worker(self) -> None:
+        # This thread alone owns the model. Only an empty session queue after
+        # parking can expire it, never a timer racing inference or shutdown.
+        timeout = None
         try:
-            started = time.perf_counter()
-            for attempt in range(2):
-                try:
-                    self.engine.load()
-                    break
-                except DictationWorkerFailure:
-                    if attempt or self.quit_event.is_set():
-                        raise
-                    self.host.show("正在恢复模型", "首次加载未响应，已重建模型进程重试", recording=None)
-            LOG.info("model loaded seconds=%.3f; worker_pid=%s", time.perf_counter() - started,
-                     getattr(self.engine, "worker_pid", None))
-            if self.quit_event.is_set():
-                return
-            try:
-                self._show_idle_model_status("正在预热 GPU", "模型已加载，正在准备首次识别")
-                self.engine.warmup()
-            except GpuBrokerConflict:
-                pass
-            except DictationWorkerFailure as error:
-                LOG.warning("optional GPU prewarm failed; recovering without repeating prewarm: %s", error)
-                self._show_idle_model_status("正在恢复模型", "预热失败，重新载入后按需启用 GPU")
-                self.engine.load()
-            except Exception:
-                LOG.exception("optional prewarm failed")
-            finally:
-                if not self.quit_event.is_set():
-                    try:
-                        self.engine.park()
-                    except Exception:
-                        LOG.exception("optional prewarm cleanup failed")
-            LOG.info("ready engine=%s; idle weights in RAM", self.settings.engine)
-            self.model_ready = True
-            self._show_idle_model_status("准备就绪", "快捷键唤出即可录音")
             while not self.quit_event.is_set():
-                recording = self.commands.get()
+                try:
+                    recording = self.commands.get(timeout=timeout)
+                except queue.Empty:
+                    current = self.recording
+                    if current is not None and not current.stopped.is_set():
+                        # A hotkey already arrived and the driver is opening.
+                        timeout = 0.25
+                        continue
+                    timeout = None
+                    self.model_ready = False
+                    try:
+                        self.engine.dispose()
+                        LOG.info("idle dictation model released")
+                    except Exception:
+                        LOG.exception("idle model cleanup failed")
+                    continue
                 if recording is None:
                     break
                 try:
+                    if not getattr(self.engine, "is_ready", self.model_ready):
+                        self.model_ready = False
+                        if not recording.cancelled.is_set():
+                            self._load_model()
                     self._recognize(recording)
                 except Exception:
                     LOG.exception("dictation session failed")
                     recording.cancelled.set()
-                    recording.error = "转写暂时失败，可重新开始"
+                    recording.error = ("转写暂时失败，可重新开始" if self.model_ready else
+                                       "语音模型加载失败，点击麦克风可重试")
                 finally:
                     if not recording.stopped.is_set():
                         self.host.post_to_ui(lambda: self.stop(cancel=True))
-                    try:
-                        if self.quit_event.is_set():
-                            self.engine.dispose()
-                        else:
+                    if not self.quit_event.is_set():
+                        try:
                             self.engine.park()
-                    except Exception:
-                        LOG.exception("GPU cleanup failed")
+                        except Exception:
+                            LOG.exception("GPU cleanup failed")
+                        self.model_ready = getattr(self.engine, "is_ready", self.model_ready)
+                        timeout = self.settings.idle_unload_seconds if self.model_ready else None
                     recording.recognition_finished.set()
                     self.host.post_to_ui(lambda r=recording: self._recording_finished(r))
-        except Exception:
-            if not self.quit_event.is_set():
-                self.initialization_failed = True
-                LOG.exception("dictation initialization failed")
-                self.host.post_to_ui(self._model_failed)
         finally:
             started = time.perf_counter()
             try:
@@ -722,14 +709,6 @@ class DictationController:
             except Exception:
                 LOG.exception("GPU release failed")
             LOG.info("dictation worker stopped; dispose_seconds=%.3f", time.perf_counter() - started)
-
-    def _model_failed(self) -> None:
-        self.cancel()
-        if self.recording is not None:
-            self.recording.recognition_finished.set()
-            self._recording_finished(self.recording)
-        self.host.set_busy(False)
-        self.host.show("语音模型加载失败", "自动恢复未成功；点击麦克风可重试，无需重启电脑", error=True)
 
     def _recognize(self, recording: Recording) -> None:
         insertion_result = InsertionResult.INSERTED

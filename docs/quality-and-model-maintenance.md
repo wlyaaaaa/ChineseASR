@@ -4,7 +4,7 @@
 
 ## 路线与调用
 
-`quick` 仍是 SenseVoiceSmall 单模型初稿；桌面听写仍是单 Qwen3-ASR，不自动保存录音或最近正文，不增加双模型等待与 LLM 润色。
+`quick` 仍是 SenseVoiceSmall 单模型初稿；桌面听写仍是单 Qwen3-ASR，首次录音时加载，空闲 20 分钟后释放进程（[配置与权重校验](../README.md#winh--ctrlwinh-语音输入)）。听写不自动保存录音或最近正文，不增加双模型等待与 LLM 润色。
 
 文件转写有两个命名配置，显式引擎参数优先于命名配置：
 
