@@ -128,7 +128,9 @@ class FileJobTests(unittest.TestCase):
         self.assertEqual(second["fallback_reason"], "previous_outcome_unknown")
         self.assertEqual(self.process.call_count, 2)
         self.assertEqual(sum("-CloudFirst" in call.args[0] for call in self.process.call_args_list), 1)
-        self.assertIn("paraformer", self.process.call_args_list[1].args[0])
+        local_cmd = self.process.call_args_list[1].args[0]
+        self.assertEqual(local_cmd[local_cmd.index("-Mode") + 1], "strict")
+        self.assertNotIn("paraformer", local_cmd)
         self.spawn.assert_not_called()
 
     def test_gpu_busy_leaves_waiting_state_without_starting_local(self):
@@ -272,6 +274,26 @@ class FileJobTests(unittest.TestCase):
         completed = jobs.file_job(self.audio, root=self.root)
         self.assertEqual((completed["status"], completed["reason"]),
                          ("succeeded", "reused_interrupted_local_bundle"))
+        self.http.assert_not_called(); self.spawn.assert_not_called(); self.process.assert_not_called()
+
+    def test_written_strict_bundle_is_recovered_when_api_never_persisted_terminal_status(self):
+        from zh_asr.strict_writer import write_strict_bundle
+        self._state()
+        directory = self.root / "outputs/api/old-strict"
+        write_strict_bundle(self.audio, primary_engine="qwen3-asr-1.7b",
+                            primary_result=[{"text": "完整合成精转稿"}],
+                            secondary_engine="sensevoice",
+                            secondary_result=[{"text": "完整合成精转稿"}],
+                            out_dir=directory)
+        snapshot = dict(jobs=[dict(job_id="old", status="running", out_dir=str(directory),
+            evidence_status="verified",
+            request=dict(mode="strict", resolved_primary_engine="qwen3-asr-1.7b",
+                         resolved_secondary_engine="sensevoice",
+                         audio=str(self.audio), audio_sha256=self.digest), outputs={})])
+        (self.root / "outputs/api/jobs.json").write_text(json.dumps(snapshot), encoding="utf-8")
+        completed = jobs.file_job(self.audio, root=self.root)
+        self.assertEqual((completed["status"], completed["reason"], completed["artifact"]["engine"]),
+                         ("succeeded", "reused_interrupted_local_bundle", "qwen3-asr-1.7b"))
         self.http.assert_not_called(); self.spawn.assert_not_called(); self.process.assert_not_called()
 
     def test_partial_markdown_cannot_turn_interrupted_job_into_success(self):

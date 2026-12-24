@@ -229,32 +229,65 @@ def _saved_success(state: dict) -> bool:
 
 
 def _completed_local_bundle(state: dict, root: Path) -> dict:
-    """Recover a fully written quick bundle even if API terminal persistence was interrupted."""
+    """Recover a fully written local bundle even if API terminal persistence was interrupted."""
     from .result_writer import extract_text
-    from .transcript_readback import _inspect_candidate
+    from .transcript_readback import _inspect_candidate, _read_long_transcript
     try:
         record = next(row for row in _read(root / "outputs/api/jobs.json").get("jobs", [])
                       if row.get("job_id") == state.get("local_job_id"))
         request = record["request"]
-        if request.get("mode") != "quick" or request.get("audio_sha256") != state["source_audio_sha256"]:
+        if request.get("audio_sha256") != state["source_audio_sha256"]:
             return {}
-        engine = request.get("resolved_engine") or request.get("engine")
-        if engine != "paraformer":
-            return {}
+        mode = request.get("mode")
         directory = Path(record["out_dir"]).resolve()
         if not directory.is_relative_to((root / "outputs/api").resolve()):
             return {}
-        prefix = Path(request["audio"]).stem + ".paraformer"
-        raw, objective, transcript = (directory / (prefix + suffix)
-                                     for suffix in (".raw.json", ".objective-result.json", ".md"))
+        if mode == "long-strict":
+            manifest_path = directory / "manifest.json"
+            objective = directory / "objective-result.json"
+            if not (manifest_path.is_file() and objective.is_file()):
+                return {}
+            manifest = json.loads(manifest_path.read_text("utf-8"))
+            transcript_raw = manifest.get("transcript_path")
+            transcript = Path(transcript_raw) if isinstance(transcript_raw, str) and transcript_raw else None
+            if transcript is None or not transcript.is_file():
+                return {}
+            long_job = {**record, "outputs": {"manifest": str(manifest_path),
+                        "transcript": str(transcript), "objective_result": str(objective)}}
+            candidate = _read_long_transcript(long_job, state["source_audio_sha256"], objective)
+            if candidate is None:
+                return {}
+            return dict(status="succeeded", route="local", job_id=record["job_id"], out_dir=str(directory),
+                        artifact=candidate["artifact"], evidence_status=candidate["evidence_status"],
+                        timestamps="unavailable", reason="reused_interrupted_local_bundle", error="")
+        stem = Path(request["audio"]).stem
+        if mode == "quick":
+            engine = request.get("resolved_engine") or request.get("engine")
+            if engine != "paraformer":
+                return {}
+            prefix = stem + ".paraformer"
+            raw, objective, transcript = (directory / (prefix + suffix)
+                                          for suffix in (".raw.json", ".objective-result.json", ".md"))
+            output_key = "raw_json"
+        elif mode == "strict":
+            engine = request.get("resolved_primary_engine") or request.get("primary_engine") or "qwen3-asr-1.7b"
+            raw = directory / f"{stem}.{engine}.raw.json"
+            objective = directory / f"{stem}.objective-result.json"
+            transcript = directory / f"{stem}.strict.md"
+            output_key = "primary_raw_json"
+        else:
+            return {}
         if not transcript.is_file():
             return {}
         candidate, _ = _inspect_candidate(job=record, request_hash=state["source_audio_sha256"],
-            output_key="raw_json", raw_value=str(raw), objective_path=objective)
+            output_key=output_key, raw_value=str(raw), objective_path=objective)
         if candidate is None:
             return {}
-        text = extract_text(json.loads(raw.read_text("utf-8"))) or "_No speech text returned._"
-        if text not in transcript.read_text("utf-8"):
+        if mode == "quick":
+            text = extract_text(json.loads(raw.read_text("utf-8"))) or "_No speech text returned._"
+            if text not in transcript.read_text("utf-8"):
+                return {}
+        elif not transcript.read_text("utf-8").strip():
             return {}
         artifact = {**candidate["artifact"], "transcript": {"path": str(transcript),
                     "size_bytes": transcript.stat().st_size, "sha256": file_sha256(transcript)}}
@@ -364,8 +397,8 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
         return {**state, "status": "waiting_gpu", "error": wait_reason}
     try:
         local = _json_process(["pwsh", "-NoProfile", "-NonInteractive", "-File",
-            str(root / "scripts/asr-smart.ps1"), "-Audio", str(audio), "-Mode", "quick",
-            "-Engine", "paraformer", "-WaitSec", "0", "-StartupTimeoutSec", "120", "-Json"], root, 150)
+            str(root / "scripts/asr-smart.ps1"), "-Audio", str(audio), "-Mode", "strict",
+            "-WaitSec", "0", "-StartupTimeoutSec", "120", "-Json"], root, 150)
         state.update(local_job_id=local["job_id"], job_id=local["job_id"],
                      status=local["status"], out_dir=local.get("out_dir"), outputs=local.get("outputs", {}),
                      local_started_at=time.time())

@@ -998,7 +998,7 @@ def _timestamp_precision_rank(value: Any) -> int:
 
 
 def _engine_rank(value: str) -> int:
-    return 2 if value.casefold() == "paraformer" else 1
+    return {"fireredasr2-llm": 4, "qwen3-asr-1.7b": 3, "paraformer": 2}.get(value.casefold(), 1)
 
 
 def _record_rejection(
