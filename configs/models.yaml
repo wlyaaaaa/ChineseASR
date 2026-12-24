@@ -19,32 +19,6 @@ speaker_verification:
   threshold: 0.31
 
 engines:
-  fireredasr2-llm:
-    adapter: firered-worker
-    role: lexical_primary
-    model: FireRedTeam/FireRedASR2-LLM
-    language: Chinese
-    options:
-      runtime: wsl
-      wsl_distribution: Ubuntu
-      python_path: /opt/chineseasr/firered/.venv/bin/python
-      source_dir: models/firered/FireRedASR2S
-      source_revision: 4e7d9aaf4482a47cec1724807026b9b151926eb5
-      model_dir: models/firered/FireRedASR2-LLM
-      model_revision: 2c5e0f415b9afb8f67cb8b00ea4c54959f70e824
-      use_half: true
-      batch_size: 1
-      max_request_inputs: 16
-      beam_size: 3
-      repetition_penalty: 3.0
-      llm_length_penalty: 1.0
-      temperature: 1.0
-      timeout_sec: 900
-      requires_pcm16_mono: true
-      max_audio_sec: 40
-      recommended_chunk_sec: 35
-    note: Optional evidence-grade lexical primary; promote only after local holdout validation.
-
   qwen3-asr-1.7b:
     adapter: qwen-asr
     role: primary
@@ -68,18 +42,6 @@ engines:
     punc_model: ct-punc
     language: auto
     note: Primary local Chinese lexical verifier; speaker attribution is intentionally disabled.
-
-  paraformer:
-    adapter: funasr
-    role: baseline
-    model: iic/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch
-    vad_model: fsmn-vad
-    punc_model: ct-punc
-    spk_model: cam++
-    language: zh
-    options:
-      model_revision: v2.0.4
-    note: Explicit timestamped Mandarin baseline with anonymous CAM++ diarization; it does not change quick or strict defaults.
 
 # File transcription only. Dictation retains its own in-memory single-model path.
 quality:
@@ -108,9 +70,6 @@ profiles:
   baseline:
     primary_engine: qwen3-asr-1.7b
     secondary_engine: sensevoice
-  high_quality:
-    primary_engine: fireredasr2-llm
-    secondary_engine: qwen3-asr-1.7b
 
 # File transcription cloud review only. No cloud engine is a local ASR default.
 # Change credit_cycle only when a new provider grant is confirmed; it resumes a

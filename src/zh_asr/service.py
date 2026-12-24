@@ -32,9 +32,7 @@ from .gpu_broker import (
 )
 from .process_control import (
     managed_popen_kwargs,
-    tagged_process_env,
     terminate_process_tree,
-    terminate_wsl_processes,
 )
 
 
@@ -124,7 +122,6 @@ class JobRequest:
     model_config_sha256: str = ""
     audio_sha256: str = ""
     runtime_code_sha256: str = ""
-    wsl_distributions: tuple[str, ...] = ()
     caller_binding: Mapping[str, Any] | None = None
     profile: str | None = None
     channel_index: int | None = None
@@ -170,7 +167,6 @@ class JobRequest:
             resolved_primary_engine,
             resolved_secondary_engine,
             model_config_sha256,
-            wsl_distributions,
         ) = _resolve_request_models(
             mode,
             engine=engine,
@@ -212,7 +208,6 @@ class JobRequest:
             profile=profile,
             channel_index=channel_index,
             important=important,
-            wsl_distributions=wsl_distributions,
             caller_binding=caller_binding,
         )
 
@@ -233,7 +228,6 @@ class JobRequest:
             "resolved_secondary_engine": self.resolved_secondary_engine,
             "model_config_sha256": self.model_config_sha256,
             "runtime_code_sha256": self.runtime_code_sha256 or "legacy_unknown",
-            "wsl_distributions": self.wsl_distributions,
             "device": self.device,
             "cache_dir": str(self.cache_dir) if self.cache_dir else None,
             "out_root": str(self.out_root),
@@ -261,7 +255,6 @@ class JobRequest:
             "model_config_sha256": self.model_config_sha256,
             "runtime_code_sha256": self.runtime_code_sha256 or "legacy_unknown",
             "audio_sha256": self.audio_sha256,
-            "wsl_distributions": list(self.wsl_distributions),
             "device": self.device,
             "out_root": str(self.out_root),
             "cache_dir": str(self.cache_dir) if self.cache_dir else None,
@@ -516,12 +509,6 @@ class TranscriptionService:
         caller_binding = (
             dict(caller_value) if isinstance(caller_value, Mapping) else None
         )
-        raw_wsl = request_data.get("wsl_distributions")
-        wsl_distributions = (
-            tuple(str(value) for value in raw_wsl if str(value).strip())
-            if isinstance(raw_wsl, (list, tuple))
-            else ()
-        )
         request = JobRequest(
             audio=Path(str(audio_value)).expanduser().resolve(),
             mode=mode,
@@ -555,7 +542,6 @@ class TranscriptionService:
             profile=_optional_str(request_data.get("profile")),
             channel_index=request_data.get("channel_index"),
             important=bool(request_data.get("important", False)),
-            wsl_distributions=wsl_distributions,
             caller_binding=caller_binding,
         )
         raw_out_dir = record.get("out_dir")
@@ -850,7 +836,7 @@ class TranscriptionService:
                     "Canceled by request; terminal state is currently memory-only.",
                 )
         if process:
-            _terminate_job_process(job, process)
+            terminate_process_tree(process)
         return job
 
     def health(self) -> dict:
@@ -1132,7 +1118,7 @@ class TranscriptionService:
             if not self._persist_jobs_locked():
                 self._append_persistence_warning_locked(job, str(error))
         if process is not None:
-            _terminate_job_process(job, process)
+            terminate_process_tree(process)
 
     def _new_job(
         self,
@@ -1227,8 +1213,7 @@ class TranscriptionService:
 
     def _run_subprocess(self, job: Job) -> ProcessResult:
         job.out_dir.mkdir(parents=True, exist_ok=True)
-        process_token = _process_token(job)
-        process_env = tagged_process_env(process_token)
+        process_env = os.environ.copy()
         process_env.pop(CALLER_BINDING_ENV, None)
         if job.request.caller_binding is not None:
             process_env[CALLER_BINDING_ENV] = json.dumps(
@@ -1263,7 +1248,7 @@ class TranscriptionService:
             canceled = job.status == "canceled"
             broker_loss_error = job.gpu_broker_loss_error
         if canceled:
-            _terminate_job_process(job, process)
+            terminate_process_tree(process)
             stdout, stderr = _bounded_communicate_after_stop(process)
             return ProcessResult(
                 returncode=process.returncode if process.returncode is not None else -1,
@@ -1271,14 +1256,14 @@ class TranscriptionService:
                 stderr=stderr,
             )
         if broker_loss_error:
-            _terminate_job_process(job, process)
+            terminate_process_tree(process)
             _bounded_communicate_after_stop(process)
             raise GpuBrokerLeaseLost(broker_loss_error)
 
         try:
             stdout, stderr = process.communicate(timeout=job.request.timeout_sec)
         except subprocess.TimeoutExpired as exc:
-            _terminate_job_process(job, process)
+            terminate_process_tree(process)
             _bounded_communicate_after_stop(process)
             raise ProcessExecutionTimeout(
                 f"Transcription command timed out after {job.request.timeout_sec:g}s."
@@ -1689,33 +1674,20 @@ def _resolve_request_models(
     primary_engine: str | None,
     secondary_engine: str | None,
     profile: str | None = None,
-) -> tuple[str | None, str | None, str | None, str, tuple[str, ...]]:
-    from .config import load_model_config, resolve_profile
+) -> tuple[str | None, str | None, str | None, str]:
+    from .config import list_transcription_engine_names, load_model_config, resolve_profile
 
     config = load_model_config()
     config_hash = ""
     if config.path.exists():
         config_hash = hashlib.sha256(config.path.read_bytes()).hexdigest()
     if mode == "quick":
-        resolved_engine = engine or config.default_engine
-        return (
-            resolved_engine,
-            None,
-            None,
-            config_hash,
-            _wsl_distributions_for_engines(config, (resolved_engine,)),
-        )
+        selected = engine or config.default_engine
+        if selected not in list_transcription_engine_names(config):
+            raise ValueError(f"Unknown ASR engine: {selected}")
+        return selected, None, None, config_hash
     resolved_primary, resolved_secondary = resolve_profile(config, profile, primary_engine, secondary_engine)
-    return (
-        None,
-        resolved_primary,
-        resolved_secondary,
-        config_hash,
-        _wsl_distributions_for_engines(
-            config,
-            (resolved_primary, resolved_secondary),
-        ),
-    )
+    return None, resolved_primary, resolved_secondary, config_hash
 
 
 def _sha256_path(path: Path) -> str:
@@ -1736,18 +1708,6 @@ def _positive_timeout(value) -> float:
     return timeout
 
 
-def _process_token(job: Job) -> str:
-    return f"chineseasr-{job.job_id}"
-
-
-def _terminate_job_process(job: Job, process: subprocess.Popen) -> None:
-    terminate_process_tree(process)
-    terminate_wsl_processes(
-        _request_wsl_distributions(job.request),
-        _process_token(job),
-    )
-
-
 def _bounded_communicate_after_stop(
     process: subprocess.Popen,
 ) -> tuple[str, str]:
@@ -1757,43 +1717,6 @@ def _bounded_communicate_after_stop(
         stdout = exc.output if isinstance(exc.output, str) else ""
         stderr = exc.stderr if isinstance(exc.stderr, str) else ""
         return stdout, stderr
-
-
-def _request_wsl_distributions(request: JobRequest) -> tuple[str, ...]:
-    if request.wsl_distributions:
-        return request.wsl_distributions
-    try:
-        from .config import load_model_config
-
-        config = load_model_config()
-    except Exception:
-        return ()
-    return _wsl_distributions_for_engines(
-        config,
-        (
-            request.resolved_engine or request.engine,
-            request.resolved_primary_engine or request.primary_engine,
-            request.resolved_secondary_engine or request.secondary_engine,
-        ),
-    )
-
-
-def _wsl_distributions_for_engines(
-    config,
-    selected: Iterable[str | None],
-) -> tuple[str, ...]:
-    distributions: list[str] = []
-    for engine_name in selected:
-        if not engine_name:
-            continue
-        spec = config.engines.get(engine_name)
-        options = getattr(spec, "options", None) or {}
-        if str(options.get("runtime", "")).strip().lower() != "wsl":
-            continue
-        distribution = str(options.get("wsl_distribution", "Ubuntu")).strip()
-        if distribution and distribution not in distributions:
-            distributions.append(distribution)
-    return tuple(distributions)
 
 
 def _optional_str(value) -> str | None:

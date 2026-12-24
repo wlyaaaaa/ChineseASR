@@ -206,16 +206,14 @@ class ServiceTests(unittest.TestCase):
 
             terminated = []
             with patch(
-                "zh_asr.service._terminate_job_process",
-                side_effect=lambda job, value: terminated.append(
-                    (job.job_id, value)
-                ),
+                "zh_asr.service.terminate_process_tree",
+                side_effect=terminated.append,
             ):
                 service.stop()
 
         self.assertEqual(running.status, "canceled")
         self.assertEqual(queued.status, "canceled")
-        self.assertEqual(terminated, [(running.job_id, process)])
+        self.assertEqual(terminated, [process])
 
     def test_cancel_still_terminates_when_history_persistence_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -240,13 +238,13 @@ class ServiceTests(unittest.TestCase):
                     "zh_asr.service._write_json_atomic",
                     side_effect=OSError("read-only state directory"),
                 ),
-                patch("zh_asr.service._terminate_job_process") as terminate,
+                patch("zh_asr.service.terminate_process_tree") as terminate,
             ):
                 canceled = service.cancel(job.job_id)
                 health = service.health()
 
         self.assertEqual("canceled", canceled.status)
-        terminate.assert_called_once_with(job, process)
+        terminate.assert_called_once_with(process)
         self.assertEqual("degraded", health["persistence"]["status"])
         self.assertFalse(health["persistence"]["ready"])
         self.assertIn("memory-only", canceled.message)
@@ -277,12 +275,12 @@ class ServiceTests(unittest.TestCase):
                     "zh_asr.service._write_json_atomic",
                     side_effect=OSError("read-only state directory"),
                 ),
-                patch("zh_asr.service._terminate_job_process") as terminate,
+                patch("zh_asr.service.terminate_process_tree") as terminate,
             ):
                 service._terminate_job_after_lease_loss(job.job_id, error)
                 health = service.health()
 
-        terminate.assert_called_once_with(job, process)
+        terminate.assert_called_once_with(process)
         self.assertEqual("lease expired", job.gpu_broker_loss_error)
         self.assertIn("lease expired", job.message)
         self.assertEqual("degraded", health["persistence"]["status"])
@@ -306,7 +304,7 @@ class ServiceTests(unittest.TestCase):
             service._processes[job.job_id] = SimpleNamespace(poll=lambda: 1)
             with (
                 patch.object(service, "_persist_jobs_locked") as persist,
-                patch("zh_asr.service._terminate_job_process") as terminate,
+                patch("zh_asr.service.terminate_process_tree") as terminate,
             ):
                 service._terminate_job_after_lease_loss(job.job_id, GpuBrokerLeaseLost("lease_not_found"))
 
@@ -952,7 +950,7 @@ class ServiceTests(unittest.TestCase):
                 for path, content in artifacts.items():
                     self.assertEqual(Path(path).read_bytes(), content)
 
-    def test_api_job_exposes_successful_firered_fallback_as_provisional(self):
+    def test_api_job_exposes_successful_primary_fallback_as_provisional(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             audio = _write_audio(root / "sample.wav")
@@ -971,7 +969,7 @@ class ServiceTests(unittest.TestCase):
                 {
                     "audio": str(audio),
                     "mode": "strict",
-                    "primary_engine": "fireredasr2-llm",
+                    "primary_engine": "sensevoice",
                     "secondary_engine": "qwen3-asr-1.7b",
                 },
                 root=root,
@@ -986,7 +984,7 @@ class ServiceTests(unittest.TestCase):
             payload["evidence_failures"],
             [
                 {
-                    "engine": "fireredasr2-llm",
+                    "engine": "sensevoice",
                     "role": "lexical_primary",
                     "error": "RuntimeError: worker exited 9",
                 }
@@ -1037,13 +1035,13 @@ class ServiceTests(unittest.TestCase):
                 (job.out_dir / "manifest.json").write_text(
                     json.dumps(
                         {
-                            "resolved_primary_engine": "fireredasr2-llm",
+                            "resolved_primary_engine": "sensevoice",
                             "resolved_secondary_engine": "qwen3-asr-1.7b",
                             "evidence_status": "provisional",
                             "evidence_failures": [
                                 {
                                     "chunk_id": "chunk-000001",
-                                    "engine": "fireredasr2-llm",
+                                    "engine": "sensevoice",
                                     "role": "lexical_primary",
                                     "error": "RuntimeError: worker exited 9",
                                 }
@@ -1076,7 +1074,7 @@ class ServiceTests(unittest.TestCase):
                 {
                     "audio": str(audio),
                     "mode": "long-strict",
-                    "primary_engine": "fireredasr2-llm",
+                    "primary_engine": "sensevoice",
                     "secondary_engine": "qwen3-asr-1.7b",
                 },
                 root=root,
@@ -1086,9 +1084,9 @@ class ServiceTests(unittest.TestCase):
 
         self.assertEqual(job.status, "succeeded")
         self.assertEqual(job.evidence_status, "provisional")
-        self.assertEqual(job.evidence_failures[0]["engine"], "fireredasr2-llm")
+        self.assertEqual(job.evidence_failures[0]["engine"], "sensevoice")
 
-    def test_run_subprocess_uses_finite_deadline_and_tagged_environment(self):
+    def test_run_subprocess_uses_finite_deadline(self):
         from zh_asr.service import ProcessExecutionTimeout
 
         class HangingProcess:
@@ -1119,20 +1117,15 @@ class ServiceTests(unittest.TestCase):
             process = HangingProcess()
 
             with (
-                patch("zh_asr.service.subprocess.Popen", return_value=process) as popen,
+                patch("zh_asr.service.subprocess.Popen", return_value=process),
                 patch("zh_asr.service.terminate_process_tree") as terminate_tree,
-                patch("zh_asr.service.terminate_wsl_processes") as terminate_wsl,
             ):
                 with self.assertRaisesRegex(ProcessExecutionTimeout, "0.1"):
                     service._run_subprocess(job)
 
-            env = popen.call_args.kwargs["env"]
-            self.assertEqual(env["ZH_ASR_PROCESS_TOKEN"], f"chineseasr-{job.job_id}")
-            self.assertIn("ZH_ASR_PROCESS_TOKEN", env["WSLENV"].split(":"))
             terminate_tree.assert_called_once_with(process)
-            terminate_wsl.assert_called_once_with((), f"chineseasr-{job.job_id}")
 
-    def test_cancel_running_job_terminates_tree_and_only_matching_wsl_token(self):
+    def test_cancel_running_job_terminates_tree(self):
         process = SimpleNamespace(pid=4343, poll=lambda: None)
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1141,8 +1134,6 @@ class ServiceTests(unittest.TestCase):
                 {
                     "audio": str(audio),
                     "mode": "strict",
-                    "primary_engine": "fireredasr2-llm",
-                    "secondary_engine": "sensevoice",
                 },
                 root=root,
             )
@@ -1151,24 +1142,14 @@ class ServiceTests(unittest.TestCase):
             job.status = "running"
             service._jobs[job.job_id] = job
             service._processes[job.job_id] = process
-            self.assertEqual(("Ubuntu",), request.wsl_distributions)
 
             with (
                 patch("zh_asr.service.terminate_process_tree") as terminate_tree,
-                patch(
-                    "zh_asr.service._request_wsl_distributions",
-                    return_value=("Ubuntu",),
-                ),
-                patch("zh_asr.service.terminate_wsl_processes") as terminate_wsl,
             ):
                 canceled = service.cancel(job.job_id)
 
         self.assertEqual("canceled", canceled.status)
         terminate_tree.assert_called_once_with(process)
-        terminate_wsl.assert_called_once_with(
-            ("Ubuntu",),
-            f"chineseasr-{job.job_id}",
-        )
 
     def test_gpu_lease_is_released_when_process_runner_times_out(self):
         events = []

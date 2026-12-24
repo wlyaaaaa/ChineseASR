@@ -127,119 +127,6 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(kwargs["punc_model"], str(cache / "iic/punc_ct-transformer_cn-en-common-vocab471067-large"))
             self.assertNotIn("spk_model", kwargs)
 
-    def test_paraformer_timeline_profile_forwards_revision_and_anonymous_speaker_model(self):
-        from zh_asr.config import get_engine_spec, load_model_config
-        from zh_asr.pipeline import _funasr_kwargs
-
-        with tempfile.TemporaryDirectory() as tmp:
-            cache = Path(tmp)
-            for relative in [
-                "iic/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
-                "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch",
-                "iic/punc_ct-transformer_cn-en-common-vocab471067-large",
-                "iic/speech_campplus_sv_zh-cn_16k-common",
-            ]:
-                (cache / relative).mkdir(parents=True)
-
-            config = load_model_config()
-            kwargs = _funasr_kwargs(get_engine_spec("paraformer"), "cuda:0", cache, config.model_aliases)
-
-        self.assertEqual(
-            kwargs["model"],
-            str(cache / "iic/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch"),
-        )
-        self.assertEqual(kwargs["model_revision"], "v2.0.4")
-        self.assertEqual(kwargs["vad_model"], str(cache / "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch"))
-        self.assertEqual(kwargs["punc_model"], str(cache / "iic/punc_ct-transformer_cn-en-common-vocab471067-large"))
-        self.assertEqual(kwargs["spk_model"], str(cache / "iic/speech_campplus_sv_zh-cn_16k-common"))
-
-    def test_explicit_paraformer_forwards_optional_preset_speaker_count(self):
-        from zh_asr.config import load_model_config
-        from zh_asr.pipeline import _generate_once_with_identity
-
-        class DummyModel:
-            def __init__(self):
-                self.calls = []
-
-            def generate(self, **kwargs):
-                self.calls.append(kwargs)
-                return [{"text": "测试"}]
-
-        model = DummyModel()
-        with patch("zh_asr.pipeline.build_model", return_value=model), patch(
-            "zh_asr.pipeline._empty_cuda_cache"
-        ):
-            _generate_once_with_identity(
-                Path("not-read.wav"),
-                "paraformer",
-                "cpu",
-                None,
-                load_model_config(),
-                preset_spk_num=2,
-            )
-            _generate_once_with_identity(
-                Path("not-read.wav"),
-                "paraformer",
-                "cpu",
-                None,
-                load_model_config(),
-            )
-
-        self.assertEqual(
-            model.calls[0],
-            {
-                "input": "not-read.wav",
-                "batch_size_s": 300,
-                "return_raw_text": True,
-                "language": "zh",
-                "preset_spk_num": 2,
-            },
-        )
-        self.assertEqual(
-            model.calls[1],
-            {"input": "not-read.wav", "batch_size_s": 300, "return_raw_text": True, "language": "zh"},
-        )
-
-    def test_paraformer_sentence_text_is_rebuilt_on_its_token_timestamps(self):
-        from zh_asr.config import load_model_config
-        from zh_asr.pipeline import (
-            _engine_generation_kwargs,
-            _generate_many_for_strict,
-            _generate_once_with_identity,
-        )
-        from test_sentence_alignment import funasr_shifted_result
-
-        class DummyModel:
-            def generate(self, **_kwargs):
-                return funasr_shifted_result()
-
-        config = load_model_config()
-        with patch("zh_asr.pipeline.build_model", side_effect=lambda *_args, **_kwargs: DummyModel()), patch(
-            "zh_asr.pipeline._empty_cuda_cache"
-        ):
-            once, _identity = _generate_once_with_identity(
-                Path("not-read.wav"), "paraformer", "cpu", None, config
-            )
-            many = _generate_many_for_strict(
-                [Path("not-read.wav")], [Path("not-written")], "paraformer", "cpu", None, config
-            )["results"][0]
-
-        for result in (once, many):
-            self.assertEqual(
-                [sentence["text"] for sentence in result[0]["sentence_info"]],
-                ["今天天气，", "我们出去。", "走走吧。"],
-            )
-            self.assertEqual(result[0]["sentence_info_alignment"]["status"], "aligned")
-        self.assertNotIn("return_raw_text", _engine_generation_kwargs("sensevoice", config))
-
-    def test_preset_speaker_count_is_rejected_for_non_paraformer_before_audio_read(self):
-        from zh_asr.pipeline import _validate_preset_speaker_count
-
-        with self.assertRaisesRegex(ValueError, "only by explicit paraformer"):
-            _validate_preset_speaker_count("sensevoice", 2)
-        with self.assertRaisesRegex(ValueError, "positive integer"):
-            _validate_preset_speaker_count("paraformer", 0)
-
     def test_funasr_kwargs_resolve_aliases_from_model_registry(self):
         from zh_asr.config import EngineSpec
         from zh_asr.pipeline import _funasr_kwargs
@@ -624,6 +511,9 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual((out_dir / "_derived").resolve(), prepared_paths[0].parent)
 
             kwargs = writer.call_args.kwargs
+            self.assertEqual(kwargs["primary_role"], "lexical_primary")
+            self.assertEqual(kwargs["secondary_role"], "lexical_verifier")
+            self.assertEqual(kwargs["primary_provenance"]["registry_role"], "primary")
             primary_audio = kwargs["primary_provenance"]["audio"]
             secondary_audio = kwargs["secondary_provenance"]["audio"]
             self.assertEqual(primary_audio, secondary_audio)
@@ -807,86 +697,6 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(observed), 2)
             self.assertEqual(observed[0], observed[1])
 
-    def test_firered_input_is_normalized_and_rejects_audio_over_model_limit(self):
-        from zh_asr.audio_frontend import PreparedAudio
-        from zh_asr.config import load_model_config
-        from zh_asr.pipeline import _prepare_engine_input
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "call.mp3"
-            source.write_bytes(b"source")
-            derivative = root / "derived.wav"
-            derivative.write_bytes(b"derived")
-            prepared = PreparedAudio(
-                source_path=source,
-                path=derivative,
-                converted=True,
-                source_sha256="source-hash",
-                derivative_sha256="derived-hash",
-                sample_rate=16000,
-                channels=1,
-                sample_width_bytes=2,
-                duration_sec=41.0,
-                ffmpeg_version="ffmpeg test",
-            )
-
-            with patch("zh_asr.pipeline.prepare_pcm16_mono", return_value=prepared):
-                with self.assertRaisesRegex(ValueError, "40 seconds"):
-                    _prepare_engine_input(
-                        source,
-                        "fireredasr2-llm",
-                        root / "_derived",
-                        load_model_config(),
-                    )
-
-    def test_strict_transcribe_records_prepared_audio_provenance_and_roles(self):
-        from zh_asr.audio_frontend import PreparedAudio
-        from zh_asr.pipeline import strict_transcribe_audio
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "call.mp3"
-            source.write_bytes(b"source")
-            derivative = root / "call.wav"
-            derivative.write_bytes(b"derived")
-            prepared = PreparedAudio(
-                source_path=source,
-                path=derivative,
-                converted=True,
-                source_sha256="source-hash",
-                derivative_sha256="derived-hash",
-                sample_rate=16000,
-                channels=1,
-                sample_width_bytes=2,
-                duration_sec=10.0,
-            )
-
-            with (
-                patch("zh_asr.pipeline.prepare_pcm16_mono", return_value=prepared),
-                patch(
-                    "zh_asr.pipeline._generate_once_with_identity",
-                    side_effect=lambda audio, engine, *_: (
-                        [{"text": f"{engine}:{audio.name}"}],
-                        {},
-                    ),
-                ),
-                patch("zh_asr.pipeline.write_strict_bundle") as writer,
-            ):
-                writer.return_value = {}
-                strict_transcribe_audio(
-                    source,
-                    primary_engine="fireredasr2-llm",
-                    secondary_engine="sensevoice",
-                    out_dir=root / "outputs",
-                )
-
-            kwargs = writer.call_args.kwargs
-            self.assertEqual(kwargs["primary_role"], "lexical_primary")
-            self.assertEqual(kwargs["secondary_role"], "lexical_verifier")
-            self.assertEqual(kwargs["primary_provenance"]["audio"]["derivative_sha256"], "derived-hash")
-            self.assertEqual(kwargs["primary_provenance"]["registry_role"], "lexical_primary")
-
     def test_transcribe_audio_many_loads_engine_once_and_writes_each_bundle(self):
         from zh_asr.pipeline import transcribe_audio_many
 
@@ -911,13 +721,6 @@ class PipelineTests(unittest.TestCase):
 
             with (
                 patch("zh_asr.pipeline.build_model", return_value=model) as build,
-                patch(
-                    "zh_asr.pipeline._prepare_engine_input",
-                    side_effect=lambda audio, _engine, _derived, _config: (
-                        audio,
-                        {"audio": {"path": str(audio)}},
-                    ),
-                ),
                 patch("zh_asr.pipeline.write_transcript_bundle") as writer,
             ):
                 writer.side_effect = lambda audio, _result, out_dir, *_args, **_kwargs: {
@@ -974,17 +777,10 @@ class PipelineTests(unittest.TestCase):
             secondary = SecondaryModel()
 
             def fake_build(engine, **_kwargs):
-                return primary if engine == "fireredasr2-llm" else secondary
+                return primary if engine == "qwen3-asr-1.7b" else secondary
 
             with (
                 patch("zh_asr.pipeline.build_model", side_effect=fake_build) as build,
-                patch(
-                    "zh_asr.pipeline._prepare_engine_input",
-                    side_effect=lambda audio, _engine, _derived, _config: (
-                        audio,
-                        {"audio": {"path": str(audio)}},
-                    ),
-                ),
                 patch("zh_asr.pipeline.write_strict_bundle") as writer,
             ):
                 writer.side_effect = lambda **kwargs: {
@@ -993,7 +789,7 @@ class PipelineTests(unittest.TestCase):
                 results = strict_transcribe_many(
                     audios,
                     out_dirs=out_dirs,
-                    primary_engine="fireredasr2-llm",
+                    primary_engine="qwen3-asr-1.7b",
                     secondary_engine="sensevoice",
                 )
 

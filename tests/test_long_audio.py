@@ -41,18 +41,15 @@ class LongAudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "src" / "zh_asr" / "worker.py"
-            runtime = root / "runtime" / "bridge.py"
             source.parent.mkdir(parents=True)
-            runtime.parent.mkdir(parents=True)
             source.write_text("VALUE = 1\n", encoding="utf-8")
-            runtime.write_text("RUNTIME = 1\n", encoding="utf-8")
 
             first = _runtime_code_identity(root)
             source.write_text("VALUE = 2\n", encoding="utf-8")
             second = _runtime_code_identity(root)
 
         self.assertEqual("zh_asr.runtime_code_identity.v1", first["schema"])
-        self.assertEqual(2, first["file_count"])
+        self.assertEqual(1, first["file_count"])
         self.assertNotEqual(first["sha256"], second["sha256"])
 
     def test_run_fingerprint_changes_when_runtime_version_changes(self):
@@ -422,7 +419,7 @@ class LongAudioTests(unittest.TestCase):
                     secondary_engine=kwargs["secondary_engine"],
                     engine_evidence=[
                         {
-                            "engine": "fireredasr2-llm",
+                            "engine": "sensevoice",
                             "role": "lexical_primary",
                             "execution_status": "failed",
                             "error": "RuntimeError: worker exited 9",
@@ -442,7 +439,7 @@ class LongAudioTests(unittest.TestCase):
                 out_dir,
                 chunk_sec=2,
                 overlap_sec=0,
-                primary_engine="fireredasr2-llm",
+                primary_engine="sensevoice",
                 secondary_engine="qwen3-asr-1.7b",
                 strict_fn=fake_strict,
             )
@@ -452,7 +449,7 @@ class LongAudioTests(unittest.TestCase):
         self.assertEqual(manifest["chunks"][0]["evidence_status"], "provisional")
         self.assertEqual(
             manifest["chunks"][0]["evidence_failures"][0]["engine"],
-            "fireredasr2-llm",
+            "sensevoice",
         )
         self.assertEqual(
             manifest["evidence_failures"][0]["role"],
@@ -590,10 +587,10 @@ class LongAudioTests(unittest.TestCase):
 
             config = _model_config(
                 config_path,
-                primary="firered",
+                primary="candidate",
                 secondary="anchor",
                 engine_options={
-                    "firered": {"recommended_chunk_sec": 35, "max_audio_sec": 40},
+                    "candidate": {"recommended_chunk_sec": 35, "max_audio_sec": 40},
                     "anchor": {"recommended_chunk_sec": 30, "max_audio_sec": 45},
                 },
             )
@@ -617,7 +614,7 @@ class LongAudioTests(unittest.TestCase):
         self.assertEqual(300, manifest["requested_chunk_sec"])
         self.assertEqual(30, manifest["chunk_sec"])
         self.assertEqual(30, manifest["effective_chunk_sec"])
-        self.assertEqual("firered", manifest["resolved_primary_engine"])
+        self.assertEqual("candidate", manifest["resolved_primary_engine"])
         self.assertEqual("anchor", manifest["resolved_secondary_engine"])
         self.assertTrue(
             all(chunk["end_ms"] - chunk["start_ms"] <= 30_000 for chunk in manifest["chunks"])
@@ -724,17 +721,17 @@ class LongAudioTests(unittest.TestCase):
             out_dir = root / "out"
             config_path = root / "models.yaml"
             config_path.write_text("stable config bytes", encoding="utf-8")
-            model_dir = root / "models" / "firered"
+            model_dir = root / "models" / "candidate"
             model_dir.mkdir(parents=True)
             receipt_path = model_dir / "MODEL_RECEIPT.json"
             receipt_path.write_text('{"revision":"revision-a","files":[]}', encoding="utf-8")
             _write_wav(audio, seconds=2)
             config = _model_config(
                 config_path,
-                primary="firered",
+                primary="candidate",
                 secondary="anchor",
                 engine_options={
-                    "firered": {
+                    "candidate": {
                         "model_dir": str(model_dir),
                         "model_revision": "revision-a",
                         "source_revision": "source-a",

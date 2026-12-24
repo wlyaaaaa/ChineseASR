@@ -58,10 +58,10 @@ class EvaluationCacheTests(unittest.TestCase):
 
     def test_engine_pair_change_reprocesses_instead_of_relabeling_old_audit(self):
         self.evaluate()
-        self.evaluate(primary_engine='fireredasr2-llm', secondary_engine='qwen3-asr-1.7b')
+        self.evaluate(primary_engine='sensevoice', secondary_engine='qwen3-asr-1.7b')
         self.assertEqual(self.calls, 2)
         metrics = json.loads((self.output / 'metrics.json').read_text(encoding='utf-8'))
-        self.assertEqual(metrics['cases'][0]['models']['primary'], 'fireredasr2-llm')
+        self.assertEqual(metrics['cases'][0]['models']['primary'], 'sensevoice')
 
     def test_legacy_path_only_audit_is_not_a_cache_proof(self):
         self.evaluate()

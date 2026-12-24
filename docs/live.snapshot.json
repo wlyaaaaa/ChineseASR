@@ -1,6 +1,6 @@
 {
   "v": 1,
-  "at": "2026-11-16T03:50:38.528123+00:00",
+  "at": "2026-12-24T17:12:13.517953+00:00",
   "scope": "本机留存的转写结果",
   "metrics": {
     "complete_audio": 810,
@@ -39,15 +39,11 @@
         "unknown": 159
       }
     },
-    "model_components": 8,
-    "models_bytes": 28499852470,
+    "model_components": 6,
+    "models_bytes": 8702818896,
     "model_list": [
       {
         "text": "Qwen3-ForcedAligner-0.6B",
-        "state_text": "已下载组件"
-      },
-      {
-        "text": "FireRedASR2-LLM",
         "state_text": "已下载组件"
       },
       {
@@ -64,10 +60,6 @@
       },
       {
         "text": "speech_fsmn_vad_zh-cn-16k-common-pytorch",
-        "state_text": "已下载组件"
-      },
-      {
-        "text": "speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
         "state_text": "已下载组件"
       },
       {
@@ -243,9 +235,9 @@
     "file_job_success": "2026-11-16T02:00:00.546317+00:00",
     "api_retained_jobs": "2026-11-16T02:00:00.546317+00:00",
     "receipt_states": "2026-11-16T01:34:58.537371+00:00",
-    "model_components": "2026-11-16T01:34:58.537371+00:00",
-    "models_bytes": "2026-11-16T01:34:58.537371+00:00",
-    "model_list": "2026-11-16T01:34:58.537371+00:00",
+    "model_components": "2026-12-24T17:12:13.517953+00:00",
+    "models_bytes": "2026-12-24T17:12:13.517953+00:00",
+    "model_list": "2026-12-24T17:12:13.517953+00:00",
     "dictation_history": "2026-11-16T02:06:23.446333+00:00",
     "recent": "2026-11-16T02:00:00.546317+00:00",
     "inventory": "2026-11-16T02:00:00.546317+00:00"

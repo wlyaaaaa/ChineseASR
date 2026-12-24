@@ -2,11 +2,11 @@
 
 项目页的留存统计、公开与本人范围及批量读取接口见 [实况取数](docs/live-integration.md)。
 
-中文录音转写与桌面听写工具。录音来源、AI 会话的云优先顺序及费用边界统一见 [项目规则](AGENTS.md)；云入口见下文。需要本地回退或交叉核对时，两路模型保留分歧并输出正文和疑点清单，争议片段可在本地回听页面复核，需要时还能输出逐句时间和匿名说话人。桌面听写用单模型，把识别结果直接输入当前文本框。
+中文录音转写与桌面听写工具。录音来源、AI 会话的云优先顺序及费用边界统一见 [项目规则](AGENTS.md)；云入口见下文。需要本地回退或交叉核对时，两路模型保留分歧并输出正文和疑点清单，争议片段可在本地回听页面复核，已有文稿可按需补时间，带时间的转写可做说话人归属。桌面听写用单模型，把识别结果直接输入当前文本框。
 
 本地回退或交叉核对路线：录音 → `Qwen3-ASR-1.7B` 主转写、`SenseVoiceSmall` 对照 → 标出两路不一致、静音出字、异常重复等疑点 → 回听复核。对应入口见下文「一分钟使用」：通过本地接口提交任务、先返回任务状态，调用方不会被长时间卡住。
 
-`ChineseASR` 的目标是把中文录音转成可审计、低幻觉、可复现的文本。本地引擎面向 Windows + CUDA 工作站，quick 使用 `SenseVoiceSmall`，strict 使用 `Qwen3-ASR-1.7B + SenseVoiceSmall`。可选的 `FireRedASR2-LLM` 是 `high_quality` 路线的词汇主引擎，不会自动取代本地 strict 组合。
+`ChineseASR` 的目标是把中文录音转成可审计、低幻觉、可复现的文本。本地引擎面向 Windows + CUDA 工作站，quick 使用 `SenseVoiceSmall`，strict 使用 `Qwen3-ASR-1.7B + SenseVoiceSmall`。
 
 项目同时提供录音转写和 Windows 桌面语音输入。本文是使用入口；项目执行规则见 `AGENTS.md`，机器状态以 PCConfig 和 Windows 现场为准。
 
@@ -58,7 +58,7 @@ AI 文件转写通过 [唯一云入口](#重要录音与存疑质量复核云入
 
 ## 文件转写质量与模型维护
 
-文件转写支持 `--profile high_quality` / `-Profile high_quality`，选择 FireRedASR2-LLM 主引擎和 Qwen3-ASR-1.7B 校验；`baseline` 保留 Qwen + SenseVoice。选择配置不改变全局默认，也不影响桌面听写。短文件、长文件和文件夹使用同一时长约束，长录音自动切分；VAD 优先寻找停顿，而不是删除未被识别为语音的区域。
+文件转写的 `--profile baseline` / `-Profile baseline` 使用 Qwen + SenseVoice，与默认 strict 组合一致。选择配置不改变全局默认，也不影响桌面听写。短文件、长文件和文件夹使用同一时长约束，长录音自动切分；VAD 优先寻找停顿，而不是删除未被识别为语音的区域。
 
 新增 Qwen3-ForcedAligner-0.6B 的固定版本安装、校验和按需对齐，供时间范围定位、音频覆盖检查及有声学时间支持的重叠去重使用。对齐成功不代表提供的文字正确。争议片段可用独立补充识别和本地回听页面复核，不进行多数投票或无音频的 LLM 文字裁决。
 
@@ -76,8 +76,8 @@ AI 文件转写通过 [唯一云入口](#重要录音与存疑质量复核云入
 
 1. `scripts\doctor.ps1` 能确认无代理、CUDA、模型配置和依赖状态。
 2. `python -m unittest discover -s tests` 没有未解释的失败；可选 fixture 缺失必须显式报告为 skip，而不是伪装通过。
-3. `scripts\smoke-asr-smart.ps1 -Json` 能完成默认 strict smart job；重要录音另用 `scripts\smoke-evidence-asr.ps1 -Audio <path> -Json` 验收 FireRed + Qwen 完整证据链。
-4. 公开仓库只包含源码、脚本、配置、测试和文档，不包含模型权重、用户音频、生成转写、模型收据或 wheelhouse 大文件。
+3. `scripts\smoke-asr-smart.ps1 -Json` 能完成默认 strict smart job。
+4. 公开仓库只包含源码、脚本、配置、测试和文档，不包含模型权重、用户音频、生成转写或模型收据。
 
 ## 适合场景
 
@@ -100,13 +100,9 @@ AI 文件转写通过 [唯一云入口](#重要录音与存疑质量复核云入
 | `strict` 主引擎 | `qwen3-asr-1.7b` | 准确率优先的中文主转写线，基于 Qwen3-ASR 权重和 `qwen-asr` runtime |
 | `strict` 对照引擎 | `sensevoice` | 快速中文声学锚点，用于发现分歧和疑似幻觉 |
 | `quick` | `sensevoice` | 单模型快速转写 |
-| 可选证据级词汇主引擎 | `fireredasr2-llm` | 隔离在 WSL 中运行；仅在显式选择时作为 strict 主引擎 |
 | 文件云转写与复核 | `qwen-audio-3.1-asr-flash` / `qwen-audio-3.1-asr-flash-message` | 短录音、方言、说话人分离用 Flash；热词及较长录音用 Message 分段实时流。模型与路由见 `configs/models.yaml` |
-| 显式时间线/匿名说话人 baseline | `paraformer` | 固定 `speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch@v2.0.4`，输出逐句 `sentence_info` 时间和 CAM++ 匿名聚类；已知两方通话的调用方可传 `--preset-spk-num 2`，省略时自动聚类；不改变 quick/strict 默认 |
 
-**Paraformer 逐句时间先核实再截证据**：`sentence_info` 的时间只用来定位。时间不可靠时（与回听、云端分段时间或另一路结果对不上，或出现只有标点的空句），截取证据前先用 ffmpeg 按候选时间截出该段（前后各留几秒），单独放进一个文件夹用 `scripts\transcribe-folder.ps1`（strict）重新听写，确认片段里就是要截的那几句，再按核实过的时间截取。
-
-FunASR 1.4.14 在相邻两个中文 VAD 段之间少拼一个空格，自带的逐句文字会每过一段就往前错一个字，长录音里能差出几十秒，结尾只剩标点。本项目让 FunASR 同时返回逐字词元（`raw_text`），按逐字时间戳把每句文字放回它自己的时间上，结果标 `sentence_info_alignment.status=aligned`；词元和时间戳数不上时不给逐句时间（`status=unaligned`，原句移到 `sentence_info_unaligned`）。没有这个标记、文字和逐字时间戳对不上的旧结果，回读按 `sentence_timestamps_misaligned` 拒收，`attribute-speakers` 也会拒绝，重跑 Paraformer 即可。
+**逐句时间先核实再截证据**：`sentence_info` 的时间只用来定位。时间不可靠时（与回听、云端分段时间或另一路结果对不上，或出现只有标点的空句），截取证据前先用 ffmpeg 按候选时间截出该段（前后各留几秒），单独放进一个文件夹用 `scripts\transcribe-folder.ps1`（strict）重新听写，确认片段里就是要截的那几句，再按核实过的时间截取。
 
 strict 模式即使一路模型失败，也会保留可用输出并生成审计包。正文会标记 `[疑似]`，`strict.audit.md` 会记录失败引擎、异常摘要和复核理由。两路都失败时输出 `[听不清]`。
 
@@ -122,7 +118,7 @@ strict 模式即使一路模型失败，也会保留可用输出并生成审计�
 
 Windows 的一次性 worker 由固定脚本经 WMI 隐藏启动，脱离提交方计划任务的进程组；不会新建计划任务或常驻调度器。本地 API 消失时先查已完成稿件，再由下一次查询安排原入口恢复，返回 `queued/reason=local_api_recovering`，不会永久等待旧作业编号。旧本地作业超过一小时会取消并标记可重试失败，不挡住其他录音。
 
-入口按实际原音 SHA-256 复用已有成功稿件；云调用复用现有 `asr-professional-cloud.ps1 -CloudFirst`，由它检查配置免费期和停用/暂停状态。云不适用或失败时保留 `fallback_reason`，本地使用现有 `strict` 路线（默认 `qwen3-asr-1.7b` + `sensevoice`，超长音频自动切入 `long-strict` 分块，并保留质量复核信号；需要精准句级时间或匿名说话人时再按需调用对齐器或 `paraformer`）；GPU 被同类或 Ollama 活动占用时返回 `waiting_gpu`，不启动本地推理，下次调用再试。`fallback_reason` 在本地成功、恢复和重复读取后仍保留，当前 `reason` 可另说明本地状态；调用方可展示云回退原因，不因此把本地成功记作失败。不会新建计划任务或常驻轮询器。
+入口按实际原音 SHA-256 复用已有成功稿件；云调用复用现有 `asr-professional-cloud.ps1 -CloudFirst`，由它检查配置免费期和停用/暂停状态。云不适用或失败时保留 `fallback_reason`，本地使用现有 `strict` 路线（默认 `qwen3-asr-1.7b` + `sensevoice`，超长音频自动切入 `long-strict` 分块，并保留质量复核信号；已有文稿按需用 `align` 补时间）；GPU 被同类或 Ollama 活动占用时返回 `waiting_gpu`，不启动本地推理，下次调用再试。`fallback_reason` 在本地成功、恢复和重复读取后仍保留，当前 `reason` 可另说明本地状态；调用方可展示云回退原因，不因此把本地成功记作失败。不会新建计划任务或常驻轮询器。
 
 直接调用云脚本时，同原音并发仍最多等 24 小时；统一 `file-job` 显式传 `-ConcurrentWaitSec 5`，后台只短等同一云请求。需要调整直接脚本的等待时可显式指定此参数。
 
@@ -149,9 +145,6 @@ cd <repo-root>
 # 长音频，自适应引擎上限切片 + 断点续跑
 .\scripts\asr-smart.ps1 -Audio C:\path\to\long.wav -Mode long-strict -WaitSec 15 -Json
 
-# 重要录音的证据级组合；不会改变默认配置
-.\scripts\asr-smart.ps1 -Audio C:\path\to\long.mp3 -Mode long-strict -PrimaryEngine fireredasr2-llm -SecondaryEngine qwen3-asr-1.7b -Important -WaitSec 15 -Json
-
 # 明确的重要/专业录音显式复核；固定哈希的受管目标执行上传
 .\scripts\asr-professional-cloud.ps1 -Audio C:\path\to\important.wav -Important -CloudUploadAuthorized -Json
 
@@ -163,9 +156,6 @@ cd <repo-root>
 
 # 批量转写文件夹
 .\scripts\transcribe-folder.ps1 -InputDir C:\path\to\audio-folder
-
-# 显式选择高质量配置批量转写
-.\scripts\transcribe-folder.ps1 -InputDir C:\path\to\audio-folder -Profile high_quality
 ```
 
 批量输出通常沿用原目录名；仅重名冲突项使用独立结果目录，可从 `summary.md` 定位，移走冲突同伴后仍复用该目录续跑。
@@ -197,7 +187,7 @@ cd <repo-root>
 
 没有保留任务、结果完整性校验失败或匹配转写没有有效时间段时，命令返回 `status=not_found` 或 `status=gap`，
 并在 `gap.code` 给出原因，不猜测时间。仍在处理的任务会返回其 ID，应继续该任务而非重复提交。重复源哈希按时间段可用性、证据、质量、覆盖和段数确定性取优，任务新旧
-本身不被当作质量证明。Paraformer 的 `sentence_info` 是当前明确支持的逐句时间和匿名说话人结构，句子文字与逐字时间戳对不上的结果以 `sentence_timestamps_misaligned` 拒收；其他引擎只有
+本身不被当作质量证明。历史 `sentence_info` 可保留逐句时间和匿名说话人，句子文字与逐字时间戳对不上的结果以 `sentence_timestamps_misaligned` 拒收，`attribute-speakers` 也会拒绝。其他结构只有
 在 raw 结构明确提供有效时间段时才会被回读。云结果只在 schema、用途、成功状态、原音哈希和每块范围都一致时可回读；其范围的
 `timestamp_granularity=chunk`，只能定位到分块。有原稿、需要按句回听时，可用[本地文案对齐](docs/known-text-alignment.md)补时间。回读确认原音、全文和时间均匹配后，自动返回 `timestamp_granularity=sentence` 和 `artifact.alignment`。原云稿的 `quality.status=unknown` 和覆盖说明保留，时间对齐不证明逐字准确或说话人身份。
 
@@ -205,12 +195,6 @@ cd <repo-root>
 
 ```powershell
 .\scripts\smoke-asr-smart.ps1 -Json
-```
-
-重要录音的完整证据链验收：
-
-```powershell
-.\scripts\smoke-evidence-asr.ps1 -Audio C:\path\to\important.mp3 -Json
 ```
 
 ## 重要录音与存疑质量复核云入口
@@ -231,7 +215,7 @@ AI 处理当前选定的录音时直接使用下面的入口，不需要已有�
 3. `-CloudFirst` 自带免费期内的自动上传依据，无需 `-CloudUploadAuthorized` 或 `-LocalOutDir`。既有 `-AutomaticReview -LocalOutDir <本地结果目录>` 保留为本地疑难结果的补跑路线；`-CloudUploadAuthorized` 仍表示调用方已取得本次明确上传授权；
 4. 本机共享加密 Key 副本可读；缺失或不可读时返回具体原因，文件入口沿用本地兜底。
 
-`-Important` 和 `-QualityReview` 不能同时使用。云入口不会自动启动 FireRed、Qwen 或其它本地双引擎；是否补本地证据链及如何回核分歧，按 [项目规则](AGENTS.md) 和当次证据用途决定。
+`-Important` 和 `-QualityReview` 不能同时使用。云入口不会自动启动本地双引擎；是否补本地证据链及如何回核分歧，按 [项目规则](AGENTS.md) 和当次证据用途决定。
 
 ASR 使用 PCConfig 的 `vendor_key_copy.py` 只读本机副本，自行发送 HTTP 或 WebSocket 请求；正常发送不经密码中心取 Key 或转发。对话来源的资料期查询仍只读既有保护入口；上述自行启动的后台任务不查资料锁。
 
@@ -285,37 +269,7 @@ strict 主线需要 Qwen ASR runtime 和权重：
 
 Qwen 的固定运行时、模型 revision 及加载前校验约束统一见 [架构说明“引擎策略”](docs/architecture.md#引擎策略)。下载脚本会生成并核验 `MODEL_RECEIPT.json`；已有固定缓存可用 `-ReceiptOnly` 只核验或生成收据，不下载也不加载模型。
 
-可选的 FireRedASR2-LLM 使用独立 WSL runtime，安装顺序如下：
-
-```powershell
-.\scripts\setup-firered.ps1
-.\scripts\download-models.ps1 -Engine fireredasr2-llm
-```
-
-默认 WSL 虚拟环境是 `/opt/chineseasr/firered/.venv`。源码和权重分别放在 Git 忽略的 `models/firered/FireRedASR2S`、`models/firered/FireRedASR2-LLM`：
-
-- 源码固定为 commit `4e7d9aaf4482a47cec1724807026b9b151926eb5`。
-- 模型固定为 revision `2c5e0f415b9afb8f67cb8b00ea4c54959f70e824`。
-- 下载完成后生成 `MODEL_RECEIPT.json`，记录 14 项必要权重文件的规范顺序、路径、大小和 SHA-256。运行时逐项校验 receipt、固定 revision、源码 HEAD 和干净工作树，任一不一致都会拒绝装载。
-
-FireRed 输入契约是 16 kHz、16-bit、mono PCM WAV；MP3 等输入由前端经 ffmpeg 生成派生 WAV。单输入硬上限为 40 秒，长音频的推荐有效切片为 35 秒。
-
-启用 `use_half: true` 且使用 CUDA 时，隔离 worker 会让 Qwen 基座首次装载即使用 BF16（GPU 不支持 BF16 时使用 FP16），避免官方实现先完整物化 FP32 权重、随后才转半精度造成的内存峰值。临时装载桥在成功或异常后都会恢复官方绑定，固定源码 checkout 不会被改写；raw 结果会记录 `llm_initial_load_dtype`。
-
-FireRed 的 CPU 装载峰值仍高于普通 ASR。本机 64GB Windows + RTX 5090 D 的已验证 WSL 配置是：
-
-```ini
-[wsl2]
-memory=32GB
-swap=8GB
-
-[experimental]
-autoMemoryReclaim=gradual
-```
-
-修改 `%UserProfile%\.wslconfig` 后需在没有重要 WSL/Docker 任务时执行 `wsl --shutdown` 再重新启动。隔离 worker 会在大权重哈希和装载前同时检查配置容量与当前可用容量，并在无法读取 Linux CUDA 内存信息时 fail-closed。半精度装载的最低配置门槛为 28 GiB RAM、34 GiB RAM+swap，启动当下还需至少 18 GiB `MemAvailable`、22 GiB `MemAvailable+SwapFree`；不满足时会区分“配置不足”和“当前占用过高”并给出可操作错误。这里的 32GB/8GB 是本机验证值，不是对所有硬件的统一承诺。
-
-常规模型下载与 FireRed runtime setup 会清理代理环境；FireRed 的 Hugging Face 权重下载保留调用进程当前代理设置，以适应实际联网环境。常规模型缓存位于 `models\modelscope`；这些模型目录都不进入 Git。
+常规模型下载会清理代理环境，缓存位于 Git 忽略的 `models\modelscope`。
 
 ## 输出文件
 
@@ -330,7 +284,6 @@ strict 模式会把最终稿和证据拆开：
 | `*.strict.receipt.json` | 绑定本次全部严格产物的路径、大小、SHA-256、语义声明与 bundle SHA |
 | `*.qwen3-asr-1.7b.raw.json` | 主模型原始输出 |
 | `*.sensevoice.raw.json` | 对照模型原始输出 |
-| `*.fireredasr2-llm.raw.json` | 显式选择 FireRed 主引擎时的原始输出 |
 
 长音频和评测流程还会写：
 
@@ -437,7 +390,7 @@ python -m zh_asr attribute-speakers C:\private\call.raw.json `
 - 若声纹或声道与有具体理由的来源、联系人、对话或句义判断相反，投影会在内部保留两边证据，并在对外单句依据中说明为何后者暂时压过前者；只有上下文判断本身冲突、或只剩无法解释的相反声学线索时，才输出 `unknown` 和 `speaker_attribution_gap=true`。
 - `recording_kind=mono_call` 且目标来自 `mix`/`mixed_not_channel_evidence` 时，投影使用更保守的 `±0.04` 声纹风险带；模型阈值仍固定为 `0.31`，不会拿单通电话重调模型。风险带内的分数只记为 `unknown` 声学线索，仍可由具体联系人、对话角色或句义依据作可撤销判断。其他录音类型继续使用模型证据的 `±0.02` 常规歧义带。
 - 这只归属“这段语音可能是谁说的”，**不证明**照片、视频、微信媒体或消息由用户发送、拥有或持有；媒体来源/Owner 必须另有明确来源事实。
-- Paraformer 的可选 CAM++ diarization 仍只是匿名聚类，可能过拆/合并，不能替代 `person:self` enrollment，也不能把 cluster ID 解释成用户。
+- 历史转写和云端返回的匿名聚类可能过拆或合并，不能替代 `person:self` 声纹登记，也不能把编号解释成本人。
 
 如果原转写没有可用时间戳，应只在真实问题需要时先补这一份录音的时间戳分句；不要批量把历史录音或每条消息转成“本人事件”。
 
@@ -449,7 +402,7 @@ python -m zh_asr attribute-speakers C:\private\call.raw.json `
 - `pending`：仍在处理；
 - `not_applicable`：quick 单引擎任务不适用证据级双引擎状态。
 
-显式使用 FireRed 时，若 FireRed 失败而对照引擎成功，流程仍会生成带 `[疑似]` 的回退文本，但 job、长音频 manifest 和对应 chunk 都会标为 `provisional`，并列出 `evidence_failures`。状态判定会重新验证收据覆盖的六项内容产物，核对路径、字节数、SHA-256、两路 raw 独立性、引擎身份、文本、执行状态、错误以及 final/audit/review 对 audit JSON 的投影；未同步重建收据的替换、损坏、缺失或语义错配会使 `verified` 降为 `unavailable`。该收据是自包含的一致性清单，不是数字签名或可信时间戳，不能单独证明外部真实性。证据级验收还必须确认每个 FireRed raw JSON 文本非空、`error=null`、运行时 dtype 正确，并且逐段审计不含 `engine_failure`；原始录音始终是权威来源，`verified` 不能替代人工核听。
+若 strict 主引擎失败而对照引擎成功，流程仍会生成带 `[疑似]` 的回退文本，但 job、长音频 manifest 和对应 chunk 都会标为 `provisional`，并列出 `evidence_failures`。状态判定会重新验证收据覆盖的六项内容产物，核对路径、字节数、SHA-256、两路 raw 独立性、引擎身份、文本、执行状态、错误以及 final/audit/review 对 audit JSON 的投影；未同步重建收据的替换、损坏、缺失或语义错配会使 `verified` 降为 `unavailable`。该收据是自包含的一致性清单，不是数字签名或可信时间戳，不能单独证明外部真实性。原始录音始终是权威来源，`verified` 不能替代人工核听。
 
 ### 空转写的客观结果
 
@@ -497,7 +450,7 @@ job 不报告为成功，且转写输出文件可能已经存在。
 
 默认 API 端口是 `18666`，刻意避开 LocalOCR 的 `18665`。旧客户端的 `-AllowGpuConflicts` / `allow_gpu_conflicts=true` 仍可被解析，但只影响没有机器级 Broker 的嵌入式外部 CUDA 进程检测，不能绕过本机 LocalGpuBroker。正式 Broker 只协调已接入它的 Ollama、LocalOCR 与 ChineseASR，不声称管理 LM Studio 等未接入进程。
 
-ChineseASR 默认向 `http://127.0.0.1:32100/_gpu_broker/*` 申请 120 秒短租约，并在工作期间每 20 秒续期。启动 ASR/OCR 前会卸载受管 Ollama 驻留模型，但不会为了 ASR 主动停止 LocalOCR；跨族 ASR/OCR 租约可以同时存在。文件转写由监督进程取得租约，工作子进程携带 opaque token 验证后把租约绑定到自己的 Windows 进程创建身份，监督进程继续续租；监督进程消失时，进程句柄 watchdog 会终止对应 worker 并清理带作业标记的 WSL 子进程。确认成功结束的 worker 可能先被 Broker 按进程退出回收，这种正常竞态不会被误报为任务失败；运行中真正的续租失败仍会终止对应进程树，并以 `gpu_broker_lost` 失败关闭。
+ChineseASR 默认向 `http://127.0.0.1:32100/_gpu_broker/*` 申请 120 秒短租约，并在工作期间每 20 秒续期。启动 ASR/OCR 前会卸载受管 Ollama 驻留模型，但不会为了 ASR 主动停止 LocalOCR；跨族 ASR/OCR 租约可以同时存在。文件转写由监督进程取得租约，工作子进程携带 opaque token 验证后把租约绑定到自己的 Windows 进程创建身份，监督进程继续续租；监督进程消失时，进程句柄 watchdog 会终止对应 worker。确认成功结束的 worker 可能先被 Broker 按进程退出回收，这种正常竞态不会被误报为任务失败；运行中真正的续租失败仍会终止对应进程树，并以 `gpu_broker_lost` 失败关闭。
 
 ## 长音频与断点续跑
 
@@ -507,11 +460,11 @@ ChineseASR 默认向 `http://127.0.0.1:32100/_gpu_broker/*` 申请 120 秒短租
 .\scripts\asr-smart.ps1 -Audio C:\path\to\long.mp3 -Mode long-strict -WaitSec 15 -Json
 ```
 
-`ChunkSec` 是请求值，不是无条件采用的固定值。实际 `effective_chunk_sec` 会取请求值与两路引擎能力上限中的最小值；选择 FireRed 时为 35 秒，并始终低于其 40 秒单输入硬上限。每个 chunk 都跑 strict 双引擎。
+`ChunkSec` 是请求值。实际 `effective_chunk_sec` 还受引擎、对齐器和质量配置约束，当前默认最多 60 秒。每个 chunk 都跑 strict 双引擎。
 
 MP3 等非标准输入先统一为 16 kHz、16-bit、mono PCM WAV。schema 2 的 `manifest.json` 记录源文件与派生文件 SHA-256、转换 provenance、模型配置 hash、固定模型/runtime 收据、运行代码身份、请求/有效切片参数、已解析引擎和 chunk 状态。内容与运行身份共同形成 fingerprint。续跑时不会只相信 manifest 的缓存状态，而会重新验证每个 chunk 的收据和全部内容；一致时才跳过，残留 `running`、内容篡改或身份变化都会转为重跑。
 
-待处理 chunk 按两路引擎最小 `max_request_inputs` 分成有界批。FireRed 配置为每批最多 16 个输入；每个批次中，每个引擎只加载一次，再处理该批所有 chunk，避免逐片重复加载模型。
+待处理 chunk 按两路引擎最小 `max_request_inputs` 分成有界批。每个批次中，每个引擎只加载一次，再处理该批所有 chunk，避免逐片重复加载模型。
 
 strict audit v2 保留两路引擎的原始文本、raw JSON 引用、provenance、分歧和人工复核项。选择策略固定为保留主引擎证据：不做多数投票，也不做语义改写。
 新生成的 strict bundle 使用包内相对引用，并由 receipt 绑定六项内容产物；完整目录复制
@@ -539,22 +492,6 @@ strict audit v2 保留两路引擎的原始文本、raw JSON 引用、provenance
 
 benchmark 按文件 stem 匹配音频和 truth，写 `_manifest\manifest.json`，不会复制你的源音频或 truth 文件。真实私人录音 benchmark 是校准手段，不需要提交到公开仓库。
 
-## 离线备用
-
-当前唯一的离线备用在 `E:\Projects\Tools\ChineseASR\offline\current\`，属于 PCConfig 已登记的 ChineseASR 项目运行数据，不进 Git，也不由现有每日备份再复制到 G/H。它是防模型或依赖包上游撤包的本机备用；E 盘本身损坏时，这份备用也不可用。
-
-备份从 `configs/models.yaml` 选择已安装、已接入适配器的引擎和支持模型：日常 quick/strict、`high_quality` 的 FireRed、显式 Paraformer、说话人模型和强制对齐器。另存 Windows 已安装环境及 FireRed WSL 隔离环境各自固定版本的 wheel、FireRed 固定提交的源码归档，以及源/副本 SHA-256 清单；不收下载缓存、示例、录音、转写正文或虚拟环境。两套 wheelhouse 的 Python/平台不同，不能混装。
-
-模型或依赖升级并完成运行时验证后，在**同一次升级流程**里刷新备用：
-
-```powershell
-.\scripts\refresh-offline.ps1
-```
-
-刷新、候选切换及失败保留方式按 [文件转写质量与模型维护](docs/quality-and-model-maintenance.md#模型安装与升级) 办理。
-
-恢复时先运行 `verify-wheelhouse.ps1` 核对清单，再用 `install-offline.ps1 -Venv <E盘新Windows虚拟环境> -RestoreModels -VerifyLinux -LinuxVenv /tmp/chineseasr-offline-<随机十六进制号>` 安装依赖并补回缺失模型/FireRed 源码；WSL `/tmp` 位于本机 E 盘的 Ubuntu 虚拟磁盘内。已有但哈希不同的模型不会被覆盖。项目源码须先从可信 Git 副本恢复。若原 `.venv` 已不存在，给两个入口传 `-HostPython <已恢复的同版本 Python 3.11 路径>`；Ubuntu/WSL 的 Python 3.12 也须先可用。此验收检查依赖、配置和源码导入，不替代真实 GPU 推理、个人录音准确率或更换电脑后的完整恢复验收。
-
 ## 模型替换
 
 同一 adapter 内换模型，优先修改 `configs/models.yaml`；字段含义和已实现的适配器统一见 [架构说明“引擎策略”](docs/architecture.md#引擎策略)。
@@ -581,13 +518,6 @@ $env:ZH_ASR_MODEL_CONFIG='C:\path\to\models.yaml'
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests
-```
-
-Paraformer 逐句时间的真实模型回归检查默认跳过；升级 FunASR 或 Paraformer 后显式运行。它把模型自带的公开示例音频重复三遍、中间隔 3 秒静音，用真实模型（默认 CPU，`ZH_ASR_MODEL_TEST_DEVICE` 可改）检查每句文字都落在自己的逐字时间上，并确认 FunASR 自带断句是否仍需重新对齐：
-
-```powershell
-$env:ZH_ASR_RUN_MODEL_TESTS = '1'
-.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_paraformer_sentence_timing_model.py"
 ```
 
 环境体检：
@@ -620,7 +550,6 @@ git status --ignored=matching --short
 - `configs\models.yaml`
 - `tests\`
 - `docs\`
-- `offline\manifests\`
 
 仓库不追踪：
 
@@ -628,11 +557,9 @@ git status --ignored=matching --short
 - `models\`
 - `outputs\`
 - `eval\corpus\`
-- `offline\current\`、`offline\staging-*\`、`offline\previous-*\`（含各自模型与 wheelhouse）
-- `offline\wheelhouse\`（旧入口遗留路径）
 - Python cache 和 build artifacts
 
-这些目录可能包含模型权重、生成转写、私人音频路径、评测材料或大型 wheel 文件。
+这些目录可能包含模型权重、生成转写、私人音频路径、评测材料或构建产物。
 
 ## 常见问题
 

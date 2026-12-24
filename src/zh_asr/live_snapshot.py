@@ -135,14 +135,12 @@ def model_card(config_root, sizes):
         return None
     engines = config.get("engines", {})
     strict = config.get("strict", {})
-    high = config.get("profiles", {}).get("high_quality", {})
     uses = {}
     for engine, label in (
         (dictation.get("engine"), "Win+H 听写"),
         (strict.get("primary_engine"), "本地精转"),
         (config.get("defaults", {}).get("engine"), "本地快转"),
         (strict.get("secondary_engine"), "交叉复核"),
-        (high.get("primary_engine"), "手动选高质量路线"),
     ):
         model = engines.get(engine, {}).get("model")
         if isinstance(model, str) and model:
@@ -153,9 +151,8 @@ def model_card(config_root, sizes):
     local = [dict(name=name, bytes=sizes.get(name), purpose="、".join(labels)) for name, labels in uses.items()]
     remaining = {name: size for name, size in sizes.items() if name not in uses}
     if remaining:
-        has_paraformer = any("paraformer" in name.lower() for name in remaining)
-        local.append(dict(name=f"Paraformer 等 {len(remaining)} 个组件" if has_paraformer else f"另外 {len(remaining)} 个组件",
-                          bytes=sum(remaining.values()), purpose="时间戳、断句、标点和说话人" if has_paraformer else "其他已安装的模型组件"))
+        local.append(dict(name=f"另外 {len(remaining)} 个组件",
+                          bytes=sum(remaining.values()), purpose="其他已安装的模型组件"))
 
     cloud_config = config.get("cloud_review", {})
     cloud = {}
@@ -241,7 +238,6 @@ def collect(data_root, code_root):
                     for key, values in states.items() for state, count in sorted(values.items())]
     models = data_root / "models"
     components = list((models / "modelscope").glob("*/*")) + list((models / "aligner").glob("*"))
-    components += [p for p in (models / "firered").glob("*") if (p / "model.pth.tar").is_file()]
     metrics.update(model_components=sum(p.is_dir() for p in components) if models.is_dir() else None,
                    models_bytes=sum(p.stat().st_size for p in models.rglob("*") if p.is_file()) if models.is_dir() else None)
     metrics["model_list"] = [dict(text=p.name, state_text="已下载组件") for p in sorted(components) if p.is_dir()]

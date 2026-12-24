@@ -9,7 +9,6 @@ This repository is intended to be safe to publish as source code.
 - model registry config under `configs`
 - unit tests under `tests`
 - architecture and usage documentation
-- small offline manifest placeholders under `offline/manifests`
 
 ## Excluded
 
@@ -19,11 +18,10 @@ The following paths are ignored and should not be pushed:
 - `models/`
 - `outputs/`
 - `eval/corpus/`
-- `offline/wheelhouse/`
 - `__pycache__/`
 - `*.egg-info/`
 
-These directories may contain model weights, generated transcripts, private audio paths, evaluation artifacts, Python build metadata, or large wheel files.
+These directories may contain model weights, generated transcripts, private audio paths, evaluation artifacts, or Python build metadata.
 
 ## Publication Checklist
 

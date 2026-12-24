@@ -8,7 +8,6 @@ import os
 import subprocess
 import sys
 import threading
-import uuid
 from pathlib import Path
 
 from .audio_outcome import load_objective_result
@@ -28,9 +27,7 @@ from .pipeline import MissingDependencyError, build_model, default_cache_dir, pr
 from .process_control import (
     managed_popen_kwargs,
     watch_process_exit,
-    tagged_process_env,
     terminate_process_tree,
-    terminate_wsl_processes,
 )
 from .proxy_guard import PROXY_ENV_NAMES, sanitize_current_process_env
 from .result_writer import canonical_json_sha256, file_sha256
@@ -95,14 +92,6 @@ def main(argv: list[str] | None = None) -> int:
     transcribe = subparsers.add_parser("transcribe", help="Transcribe one audio file.")
     transcribe.add_argument("audio", type=Path)
     transcribe.add_argument("--engine", choices=engine_choices, default=model_config.default_engine)
-    transcribe.add_argument(
-        "--preset-spk-num",
-        type=int,
-        help=(
-            "Only with explicit --engine paraformer: constrain anonymous diarization to a known "
-            "positive speaker count. Omit to retain automatic clustering."
-        ),
-    )
     transcribe.add_argument("--device", default="cuda:0")
     transcribe.add_argument("--out-dir", type=Path, default=Path("outputs"))
     transcribe.add_argument("--cache-dir", type=Path, default=default_cache_dir())
@@ -317,15 +306,7 @@ def main(argv: list[str] | None = None) -> int:
                 _GPU_LEASE_AUTHENTICATED.set(True)
                 supervisor_pid = os.environ.pop("ZH_ASR_SUPERVISOR_PID", "")
                 if supervisor_pid:
-                    process_token = os.environ.get("ZH_ASR_PROCESS_TOKEN", "")
-                    distributions = _cli_wsl_distributions(list(sys.argv[1:] if argv is None else argv))
-                    def parent_exited():
-                        try:
-                            if process_token:
-                                terminate_wsl_processes(distributions, process_token)
-                        finally:
-                            os._exit(71)
-                    watch_process_exit(int(supervisor_pid), parent_exited)
+                    watch_process_exit(int(supervisor_pid), lambda: os._exit(71))
             else:
                 command_argv = list(sys.argv[1:] if argv is None else argv)
                 if args.command == "align":
@@ -373,7 +354,6 @@ def main(argv: list[str] | None = None) -> int:
                     out_dir=args.out_dir,
                     cache_dir=args.cache_dir,
                     config=model_config,
-                    preset_spk_num=args.preset_spk_num,
                     caller_binding=caller_binding,
                 ),
             )
@@ -765,8 +745,6 @@ def _supervise_gpu_cli(argv: list[str], *, timeout_seconds: float | None = None,
     """Run one public GPU CLI invocation in a killable supervised worker."""
     process_holder: dict[str, subprocess.Popen] = {}
     worker_stopped_on_loss = threading.Event()
-    process_token = f"chineseasr-cli-{uuid.uuid4().hex}"
-    wsl_distributions = _cli_wsl_distributions(argv)
 
     def terminate_on_loss(_error) -> None:
         process = process_holder.get("process")
@@ -775,16 +753,13 @@ def _supervise_gpu_cli(argv: list[str], *, timeout_seconds: float | None = None,
         worker_stopped_on_loss.set()
         if process is not None:
             terminate_process_tree(process)
-        # ``wsl.exe`` is only the Windows-side launcher.  A Linux worker can
-        # outlive it, so also signal descendants carrying this exact token.
-        terminate_wsl_processes(wsl_distributions, process_token)
 
     from contextlib import nullcontext
     lease = GpuBrokerLease("chineseasr-cli") if gpu else None
     if lease:
         lease.set_on_lost(terminate_on_loss)
     with lease if lease else nullcontext():
-        env = tagged_process_env(process_token)
+        env = os.environ.copy()
         env.pop("ZH_ASR_GPU_BROKER_LEASE_HELD", None)
         if lease:
             env[GPU_BROKER_CHILD_TOKEN_ENV] = lease.token
@@ -817,65 +792,6 @@ def _supervise_gpu_cli(argv: list[str], *, timeout_seconds: float | None = None,
         finally:
             if process.poll() is None:
                 terminate_process_tree(process)
-            terminate_wsl_processes(wsl_distributions, process_token)
-
-
-def _cli_wsl_distributions(argv: list[str]) -> tuple[str, ...]:
-    """Resolve WSL distributions for a supervised CLI invocation."""
-
-    try:
-        config = load_model_config()
-    except Exception:
-        return ()
-    command = argv[0] if argv else ""
-
-    def option(name: str) -> str | None:
-        for argument in argv:
-            if argument.startswith(name + "="):
-                return argument.split("=", 1)[1] or None
-        try:
-            index = argv.index(name)
-        except ValueError:
-            return None
-        if index + 1 >= len(argv):
-            return None
-        value = str(argv[index + 1]).strip()
-        return value or None
-
-    selected: list[str] = []
-    profile_pair = resolve_profile(config, option("--profile"),
-        option("--primary-engine"), option("--secondary-engine")) if command in {
-        "strict", "long", "eval", "benchmark", "batch"} else (None, None)
-    if command in {"strict", "long", "eval", "benchmark"}:
-        selected.extend(
-            [
-                profile_pair[0],
-                profile_pair[1],
-            ]
-        )
-    elif command == "batch":
-        if (option("--mode") or "strict").lower() == "quick":
-            selected.append(option("--engine") or config.default_engine)
-        else:
-            selected.extend(
-                [
-                    profile_pair[0],
-                    profile_pair[1],
-                ]
-            )
-    elif command in {"transcribe", "warmup"}:
-        selected.append(option("--engine") or config.default_engine)
-
-    distributions: list[str] = []
-    for engine_name in selected:
-        spec = config.engines.get(engine_name)
-        options = getattr(spec, "options", None) or {}
-        if str(options.get("runtime", "")).strip().lower() != "wsl":
-            continue
-        distribution = str(options.get("wsl_distribution", "Ubuntu")).strip()
-        if distribution and distribution not in distributions:
-            distributions.append(distribution)
-    return tuple(distributions)
 
 
 def _doctor(model_config) -> int:

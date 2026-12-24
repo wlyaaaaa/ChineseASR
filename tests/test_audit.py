@@ -12,7 +12,7 @@ class AuditTests(unittest.TestCase):
         report = build_audit_report(
             primary_engine="sensevoice",
             primary_text="今天下午三点开会。",
-            secondary_engine="paraformer",
+            secondary_engine="qwen3-asr-1.7b",
             secondary_text="今天下午三点开会。",
         )
 
@@ -31,7 +31,7 @@ class AuditTests(unittest.TestCase):
         report = build_audit_report(
             primary_engine="sensevoice",
             primary_text="明天上午九点去医院。",
-            secondary_engine="paraformer",
+            secondary_engine="qwen3-asr-1.7b",
             secondary_text="明天上午九点去会议室。",
         )
 
@@ -47,7 +47,7 @@ class AuditTests(unittest.TestCase):
         report = build_audit_report(
             primary_engine="sensevoice",
             primary_text="",
-            secondary_engine="paraformer",
+            secondary_engine="qwen3-asr-1.7b",
             secondary_text="",
         )
 
@@ -61,7 +61,7 @@ class AuditTests(unittest.TestCase):
         report = build_audit_report(
             primary_engine="sensevoice",
             primary_text="谢谢观看。",
-            secondary_engine="paraformer",
+            secondary_engine="qwen3-asr-1.7b",
             secondary_text="",
         )
 
@@ -76,7 +76,7 @@ class AuditTests(unittest.TestCase):
         report = build_audit_report(
             primary_engine="sensevoice",
             primary_text=repeated,
-            secondary_engine="paraformer",
+            secondary_engine="qwen3-asr-1.7b",
             secondary_text=repeated,
         )
 
@@ -91,7 +91,7 @@ class AuditTests(unittest.TestCase):
         report = build_audit_report(
             primary_engine="sensevoice",
             primary_text="开放时间早上九点。",
-            secondary_engine="paraformer",
+            secondary_engine="qwen3-asr-1.7b",
             secondary_text="开放时间早上九点。",
             expect_empty=True,
         )
@@ -106,7 +106,7 @@ class AuditTests(unittest.TestCase):
         report = build_audit_report(
             primary_engine="sensevoice",
             primary_text="开饭时间早上九点至下午五点。",
-            secondary_engine="paraformer",
+            secondary_engine="qwen3-asr-1.7b",
             secondary_text="开放时间早上九点至下午五点",
         )
 
@@ -173,7 +173,7 @@ class AuditTests(unittest.TestCase):
         )
 
         report = build_audit_report(
-            primary_engine="fireredasr2-llm",
+            primary_engine="sensevoice",
             primary_text="可以去一楼换票。\n远程方式没法调。",
             secondary_engine="qwen3-asr-1.7b",
             secondary_text="可以去一楼换票。\n远程方式可以调。",
@@ -181,7 +181,7 @@ class AuditTests(unittest.TestCase):
             secondary_role="lexical_verifier",
             primary_segments=primary_segments,
             secondary_segments=secondary_segments,
-            primary_raw_result_reference="call.firered.raw.json",
+            primary_raw_result_reference="call.sensevoice.raw.json",
             secondary_raw_result_reference="call.qwen.raw.json",
         )
 
@@ -192,7 +192,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report.engine_evidence[0].role, "lexical_primary")
         self.assertEqual(
             report.engine_evidence[0].raw_result_reference,
-            "call.firered.raw.json",
+            "call.sensevoice.raw.json",
         )
         self.assertEqual(report.engine_evidence[0].segments[1].text, "远程方式没法调。")
         self.assertEqual(len(report.disagreements), 1)
@@ -211,7 +211,7 @@ class AuditTests(unittest.TestCase):
         from zh_asr.audit import build_audit_report
 
         report = build_audit_report(
-            primary_engine="fireredasr2-llm",
+            primary_engine="sensevoice",
             primary_text="",
             secondary_engine="qwen3-asr-1.7b",
             secondary_text="可以去一楼换票。",
@@ -220,7 +220,7 @@ class AuditTests(unittest.TestCase):
 
         self.assertEqual(report.status, "engine_failure")
         self.assertEqual(report.evidence_status, "provisional")
-        self.assertEqual(report.engine_evidence[0].engine, "fireredasr2-llm")
+        self.assertEqual(report.engine_evidence[0].engine, "sensevoice")
         self.assertEqual(report.engine_evidence[0].execution_status, "failed")
         self.assertIn("CUDA out of memory", report.engine_evidence[0].error)
         self.assertEqual(report.engine_evidence[1].execution_status, "succeeded")
@@ -229,7 +229,7 @@ class AuditTests(unittest.TestCase):
         from zh_asr.audit import build_audit_report
 
         report = build_audit_report(
-            primary_engine="fireredasr2-llm",
+            primary_engine="sensevoice",
             primary_text="",
             secondary_engine="qwen3-asr-1.7b",
             secondary_text="",
@@ -248,7 +248,7 @@ class AuditTests(unittest.TestCase):
             Path(outputs["primary_json"]).unlink()
             status, failures = validate_strict_artifact_bundle(
                 outputs,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -263,7 +263,7 @@ class AuditTests(unittest.TestCase):
             Path(outputs["secondary_json"]).write_text("{", encoding="utf-8")
             status, failures = validate_strict_artifact_bundle(
                 outputs,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -282,7 +282,7 @@ class AuditTests(unittest.TestCase):
             _refresh_receipt(outputs, "audit_json")
             status, failures = validate_strict_artifact_bundle(
                 outputs,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -302,7 +302,7 @@ class AuditTests(unittest.TestCase):
 
                     status, failures = validate_strict_artifact_bundle(
                         outputs,
-                        expected_primary_engine="fireredasr2-llm",
+                        expected_primary_engine="sensevoice",
                         expected_secondary_engine="qwen3-asr-1.7b",
                     )
 
@@ -344,7 +344,7 @@ class AuditTests(unittest.TestCase):
 
                 status, failures = validate_strict_artifact_bundle(
                     outputs,
-                    expected_primary_engine="fireredasr2-llm",
+                    expected_primary_engine="sensevoice",
                     expected_secondary_engine="qwen3-asr-1.7b",
                 )
 
@@ -398,7 +398,7 @@ class AuditTests(unittest.TestCase):
 
             status, failures = validate_strict_artifact_bundle(
                 outputs,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -427,7 +427,7 @@ class AuditTests(unittest.TestCase):
 
             status, failures = validate_strict_artifact_bundle(
                 service_outputs,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -491,7 +491,7 @@ class AuditTests(unittest.TestCase):
 
             status, failures = validate_strict_artifact_bundle(
                 outputs,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -514,7 +514,7 @@ class AuditTests(unittest.TestCase):
 
             status, failures = validate_strict_artifact_bundle(
                 outputs,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -561,7 +561,7 @@ class AuditTests(unittest.TestCase):
 
                     status, failures = validate_strict_artifact_bundle(
                         outputs,
-                        expected_primary_engine="fireredasr2-llm",
+                        expected_primary_engine="sensevoice",
                         expected_secondary_engine="qwen3-asr-1.7b",
                     )
 
@@ -600,7 +600,7 @@ class AuditTests(unittest.TestCase):
 
                     status, failures = validate_strict_artifact_bundle(
                         outputs,
-                        expected_primary_engine="fireredasr2-llm",
+                        expected_primary_engine="sensevoice",
                         expected_secondary_engine="qwen3-asr-1.7b",
                     )
 
@@ -618,9 +618,9 @@ def _write_strict_artifact_fixture(root: Path) -> dict[str, str]:
     audio.write_bytes(b"fake wav")
     paths = write_strict_bundle(
         audio_path=audio,
-        primary_engine="fireredasr2-llm",
+        primary_engine="sensevoice",
         primary_result={
-            "engine": "fireredasr2-llm",
+            "engine": "sensevoice",
             "text": "可以去一楼换票。",
             "error": None,
         },

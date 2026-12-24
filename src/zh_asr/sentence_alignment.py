@@ -9,7 +9,7 @@ seconds and the tail becomes punctuation-only sentences.  Punctuation ids,
 token timestamps, sentence bounds and ``spk`` labels stay aligned with each
 other; only the sentence text is displaced.
 
-The pipeline requests ``return_raw_text``: its space-separated tokens are
+Legacy results may include ``raw_text``: its space-separated tokens are
 one-to-one with ``timestamp``.  ``realign_sentence_info`` rebuilds each
 sentence's text from the tokens under its timestamps, and
 ``sentence_alignment_failures`` lets readers reject sentence text that cannot be

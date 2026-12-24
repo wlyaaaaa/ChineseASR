@@ -24,7 +24,6 @@ from .audio_frontend import (
 from .config import ModelConfig, get_engine_spec, load_model_config
 from .proxy_guard import sanitize_current_process_env
 from .result_writer import canonical_json_sha256, extract_text, write_transcript_bundle
-from .sentence_alignment import realign_sentence_info
 from .strict_writer import write_strict_bundle
 
 
@@ -68,41 +67,30 @@ def transcribe_audio(
     out_dir: Path | None = None,
     cache_dir: Path | None = None,
     config: ModelConfig | None = None,
-    preset_spk_num: int | None = None,
     caller_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     model_config = config or load_model_config()
     engine_name = engine or model_config.default_engine
-    preset_speaker_count = _validate_preset_speaker_count(engine_name, preset_spk_num)
     if not audio_path.exists():
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
     output_dir = out_dir or project_root() / "outputs"
-    engine_audio, provenance = _prepare_engine_input(
-        audio_path,
-        engine_name,
-        output_dir / "_derived",
-        model_config,
-    )
+    provenance = _engine_provenance(engine_name, model_config)
+    provenance["audio"] = _input_audio(audio_path)
     result, runtime_identity = _generate_once_with_identity(
-        engine_audio,
+        audio_path,
         engine_name,
         device,
         cache_dir,
         model_config,
-        preset_spk_num=preset_speaker_count,
     )
     if runtime_identity:
         provenance["runtime_identity"] = runtime_identity
-    diarization_request = _speaker_diarization_request(engine_name, preset_speaker_count)
-    if diarization_request:
-        provenance["speaker_diarization"] = dict(diarization_request["speaker_diarization"])
     return write_transcript_bundle(
         audio_path,
         result,
         output_dir,
         engine_name,
         primary_provenance=provenance,
-        request_options=diarization_request,
         caller_binding=caller_binding,
     )
 
@@ -209,10 +197,10 @@ def strict_transcribe_audio(
             )
     else:
         primary_result, primary_error, primary_sec, primary_provenance = _generate_for_strict(
-            audio_path, primary_name, device, cache_dir, model_config, derived_dir
+            audio_path, primary_name, device, cache_dir, model_config
         )
         secondary_result, secondary_error, secondary_sec, secondary_provenance = _generate_for_strict(
-            audio_path, secondary_name, device, cache_dir, model_config, derived_dir
+            audio_path, secondary_name, device, cache_dir, model_config
         )
     if channel_identity:
         primary_provenance["channel_selection"] = channel_identity
@@ -324,21 +312,15 @@ def _generate_many_for_strict(
     results: list[Any | None] = [None] * count
     errors: list[str | None] = [None] * count
     provenance: list[dict[str, Any]] = [_engine_provenance(engine, config) for _ in audio_paths]
-    prepared: list[Path | None] = [None] * count
 
-    for index, (audio_path, out_dir) in enumerate(zip(audio_paths, out_dirs, strict=True)):
+    for index, (audio_path, _) in enumerate(zip(audio_paths, out_dirs, strict=True)):
         try:
-            prepared[index], provenance[index] = _prepare_engine_input(
-                audio_path,
-                engine,
-                out_dir / "_derived",
-                config,
-            )
+            provenance[index]["audio"] = _input_audio(audio_path)
         except Exception as exc:
             errors[index] = f"{type(exc).__name__}: {exc}"
             results[index] = _engine_failure_result(engine, exc)
 
-    valid_indices = [index for index, path in enumerate(prepared) if path is not None]
+    valid_indices = [index for index, error in enumerate(errors) if error is None]
     if valid_indices:
         model = None
         try:
@@ -351,7 +333,7 @@ def _generate_many_for_strict(
             generation_kwargs = _engine_generation_kwargs(engine, config)
             if callable(generate_many):
                 generated = generate_many(
-                    [str(prepared[index]) for index in valid_indices],
+                    [str(audio_paths[index]) for index in valid_indices],
                     **generation_kwargs,
                 )
                 if not isinstance(generated, list) or len(generated) != len(valid_indices):
@@ -369,24 +351,22 @@ def _generate_many_for_strict(
                     results[index] = _attach_speech_detection_if_empty(
                         normalized,
                         model,
-                        prepared[index],
+                        audio_paths[index],
                         engine,
                         config,
                     )
             else:
                 for index in valid_indices:
                     try:
-                        generated = realign_sentence_info(
-                            model.generate(
-                                input=str(prepared[index]),
-                                batch_size_s=300,
-                                **generation_kwargs,
-                            )
+                        generated = model.generate(
+                            input=str(audio_paths[index]),
+                            batch_size_s=300,
+                            **generation_kwargs,
                         )
                         results[index] = _attach_speech_detection_if_empty(
                             generated,
                             model,
-                            prepared[index],
+                            audio_paths[index],
                             engine,
                             config,
                         )
@@ -421,19 +401,13 @@ def _generate_for_strict(
     device: str,
     cache_dir: Path | None,
     config: ModelConfig,
-    derived_dir: Path,
 ) -> tuple[Any, str | None, float, dict[str, Any]]:
     started = time.perf_counter()
     provenance = _engine_provenance(engine, config)
     try:
-        engine_audio, provenance = _prepare_engine_input(
-            audio_path,
-            engine,
-            derived_dir,
-            config,
-        )
+        provenance["audio"] = _input_audio(audio_path)
         result, runtime_identity = _generate_once_with_identity(
-            engine_audio,
+            audio_path,
             engine,
             device,
             cache_dir,
@@ -495,8 +469,6 @@ def _generate_once_with_identity(
     device: str,
     cache_dir: Path | None,
     config: ModelConfig,
-    *,
-    preset_spk_num: int | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     model = build_model(engine, device=device, cache_dir=cache_dir, config=config)
     try:
@@ -505,9 +477,7 @@ def _generate_once_with_identity(
             "batch_size_s": 300,
         }
         generate_kwargs.update(_engine_generation_kwargs(engine, config))
-        if preset_spk_num is not None:
-            generate_kwargs["preset_spk_num"] = preset_spk_num
-        result = realign_sentence_info(model.generate(**generate_kwargs))
+        result = model.generate(**generate_kwargs)
         result = _attach_speech_detection_if_empty(
             result,
             model,
@@ -522,28 +492,6 @@ def _generate_once_with_identity(
         _empty_cuda_cache()
 
 
-def _validate_preset_speaker_count(engine: str, value: int | None) -> int | None:
-    if value is None:
-        return None
-    if engine != "paraformer":
-        raise ValueError("preset_spk_num is supported only by explicit paraformer transcription.")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError("preset_spk_num must be a positive integer when provided.")
-    return value
-
-
-def _speaker_diarization_request(engine: str, preset_spk_num: int | None) -> dict[str, Any]:
-    if engine != "paraformer":
-        return {}
-    return {
-        "speaker_diarization": {
-            "mode": "preset" if preset_spk_num is not None else "automatic",
-            "preset_spk_num": preset_spk_num,
-            "identity": "anonymous_only",
-        }
-    }
-
-
 def _model_runtime_identity(model: Any) -> dict[str, Any]:
     identity = getattr(model, "runtime_identity", None)
     return dict(identity) if isinstance(identity, dict) else {}
@@ -554,18 +502,13 @@ def _engine_generation_kwargs(engine: str, config: ModelConfig) -> dict[str, Any
 
     FunASR's ``AutoModel`` does not inherit ``EngineSpec.language`` from its
     loader configuration.  Supply the configured hint at generation time;
-    Qwen and FireRed adapters own their language handling.
-
-    Engines with a speaker model emit ``sentence_info``; they also return the
-    raw timed tokens so ``realign_sentence_info`` can rebuild sentence text.
+    The Qwen adapter handles its own language settings.
     """
 
     spec = get_engine_spec(engine, config=config)
     if spec.adapter != "funasr":
         return {}
     kwargs: dict[str, Any] = {}
-    if spec.spk_model:
-        kwargs["return_raw_text"] = True
     language = str(spec.language or "").strip()
     if not language or language.lower() == "auto":
         return kwargs
@@ -637,32 +580,9 @@ def _attach_speech_detection_if_empty(
     }
 
 
-def _prepare_engine_input(
-    audio_path: Path,
-    engine: str,
-    derived_dir: Path,
-    config: ModelConfig,
-) -> tuple[Path, dict[str, Any]]:
-    spec = get_engine_spec(engine, config=config)
-    provenance = _engine_provenance(engine, config)
-    options = spec.options or {}
-    if not bool(options.get("requires_pcm16_mono", False)):
-        provenance["audio"] = {
-            "source_path": str(audio_path.resolve()),
-            "path": str(audio_path.resolve()),
-            "converted": False,
-        }
-        return audio_path, provenance
-
-    prepared = prepare_pcm16_mono(audio_path, derived_dir)
-    max_audio_sec = float(options.get("max_audio_sec", 0) or 0)
-    if max_audio_sec and prepared.duration_sec > max_audio_sec:
-        raise ValueError(
-            f"Engine '{engine}' supports at most {max_audio_sec:g} seconds per input; "
-            "use long-strict mode so the recording is split safely."
-        )
-    provenance["audio"] = prepared.as_dict()
-    return prepared.path, provenance
+def _input_audio(audio_path: Path) -> dict[str, Any]:
+    path = str(audio_path.resolve())
+    return {"source_path": path, "path": path, "converted": False}
 
 
 def _uses_shared_default_strict_audio(
@@ -670,16 +590,10 @@ def _uses_shared_default_strict_audio(
     secondary_engine: str,
     config: ModelConfig,
 ) -> bool:
-    if (
-        primary_engine != config.strict_primary_engine
-        or secondary_engine != config.strict_secondary_engine
-    ):
-        return False
-    for engine in (primary_engine, secondary_engine):
-        options = get_engine_spec(engine, config=config).options or {}
-        if bool(options.get("requires_pcm16_mono", False)):
-            return False
-    return True
+    return (
+        primary_engine == config.strict_primary_engine
+        and secondary_engine == config.strict_secondary_engine
+    )
 
 
 def _engine_provenance(engine: str, config: ModelConfig) -> dict[str, Any]:

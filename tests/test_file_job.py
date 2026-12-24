@@ -130,7 +130,6 @@ class FileJobTests(unittest.TestCase):
         self.assertEqual(sum("-CloudFirst" in call.args[0] for call in self.process.call_args_list), 1)
         local_cmd = self.process.call_args_list[1].args[0]
         self.assertEqual(local_cmd[local_cmd.index("-Mode") + 1], "strict")
-        self.assertNotIn("paraformer", local_cmd)
         self.spawn.assert_not_called()
 
     def test_gpu_busy_leaves_waiting_state_without_starting_local(self):

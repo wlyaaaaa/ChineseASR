@@ -17,9 +17,9 @@ class StrictWriterTests(unittest.TestCase):
             source_dir = root / "source"
             paths = write_strict_bundle(
                 audio_path=audio,
-                primary_engine="fireredasr2-llm",
+                primary_engine="sensevoice",
                 primary_result={
-                    "engine": "fireredasr2-llm",
+                    "engine": "sensevoice",
                     "text": "可以去一楼换票。",
                 },
                 secondary_engine="qwen3-asr-1.7b",
@@ -58,7 +58,7 @@ class StrictWriterTests(unittest.TestCase):
             }
             status, failures = validate_strict_artifact_bundle(
                 moved_paths,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -77,7 +77,7 @@ class StrictWriterTests(unittest.TestCase):
                 audio_path=audio,
                 primary_engine="sensevoice",
                 primary_result=[{"text": "明天上午九点去医院。"}],
-                secondary_engine="paraformer",
+                secondary_engine="qwen3-asr-1.7b",
                 secondary_result=[{"text": "明天上午九点去会议室。"}],
                 out_dir=root / "outputs",
             )
@@ -111,7 +111,7 @@ class StrictWriterTests(unittest.TestCase):
                 audio_path=audio,
                 primary_engine="sensevoice",
                 primary_result=[{"text": "谢谢观看。"}],
-                secondary_engine="paraformer",
+                secondary_engine="qwen3-asr-1.7b",
                 secondary_result=[{"text": ""}],
                 out_dir=root / "outputs",
                 expect_empty=True,
@@ -120,7 +120,7 @@ class StrictWriterTests(unittest.TestCase):
             status, failures = validate_strict_artifact_bundle(
                 paths,
                 expected_primary_engine="sensevoice",
-                expected_secondary_engine="paraformer",
+                expected_secondary_engine="qwen3-asr-1.7b",
             )
 
         rule_ids = {hit["id"] for hit in audit_json["rule_hits"]}
@@ -141,8 +141,8 @@ class StrictWriterTests(unittest.TestCase):
                 audio_path=audio,
                 primary_engine="sensevoice",
                 primary_result={"engine": "sensevoice", "text": "", "error": None},
-                secondary_engine="paraformer",
-                secondary_result={"engine": "paraformer", "text": "", "error": None},
+                secondary_engine="qwen3-asr-1.7b",
+                secondary_result={"engine": "qwen3-asr-1.7b", "text": "", "error": None},
                 out_dir=root / "outputs",
                 expect_empty=True,
             )
@@ -151,7 +151,7 @@ class StrictWriterTests(unittest.TestCase):
             status, failures = validate_strict_artifact_bundle(
                 paths,
                 expected_primary_engine="sensevoice",
-                expected_secondary_engine="paraformer",
+                expected_secondary_engine="qwen3-asr-1.7b",
             )
 
         self.assertEqual(audit_json["status"], "unclear")
@@ -184,7 +184,7 @@ class StrictWriterTests(unittest.TestCase):
 
             paths = write_strict_bundle(
                 audio_path=audio,
-                primary_engine="fireredasr2-llm",
+                primary_engine="sensevoice",
                 primary_result=primary_result,
                 secondary_engine="qwen3-asr-1.7b",
                 secondary_result=secondary_result,
@@ -207,7 +207,7 @@ class StrictWriterTests(unittest.TestCase):
         )
         self.assertTrue(
             audit_json["engine_evidence"][0]["raw_result_reference"].endswith(
-                "support-call.fireredasr2-llm.raw.json"
+                "support-call.sensevoice.raw.json"
             )
         )
         self.assertEqual(audit_json["disagreements"][0]["scope"], "segment")
@@ -230,9 +230,9 @@ class StrictWriterTests(unittest.TestCase):
             audio.write_bytes(b"fake wav")
             paths = write_strict_bundle(
                 audio_path=audio,
-                primary_engine="fireredasr2-llm",
+                primary_engine="sensevoice",
                 primary_result={
-                    "engine": "fireredasr2-llm",
+                    "engine": "sensevoice",
                     "text": "",
                     "error": {"type": "RuntimeError", "message": "worker exited 9"},
                 },
@@ -244,7 +244,7 @@ class StrictWriterTests(unittest.TestCase):
             audit_json = json.loads(paths["audit_json"].read_text(encoding="utf-8"))
             evidence_status, failures = validate_strict_artifact_bundle(
                 paths,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 
@@ -273,8 +273,8 @@ class StrictWriterTests(unittest.TestCase):
             audio.write_bytes(b"fake wav")
             paths = write_strict_bundle(
                 audio_path=audio,
-                primary_engine="fireredasr2-llm",
-                primary_result={"engine": "fireredasr2-llm", "text": "可以去一楼换票。"},
+                primary_engine="sensevoice",
+                primary_result={"engine": "sensevoice", "text": "可以去一楼换票。"},
                 secondary_engine="qwen3-asr-1.7b",
                 secondary_result={"engine": "qwen3-asr-1.7b", "text": "可以去一楼换票。"},
                 out_dir=root / "outputs",
@@ -283,7 +283,7 @@ class StrictWriterTests(unittest.TestCase):
             receipt = json.loads(paths["receipt"].read_text(encoding="utf-8"))
             status, failures = validate_strict_artifact_bundle(
                 paths,
-                expected_primary_engine="fireredasr2-llm",
+                expected_primary_engine="sensevoice",
                 expected_secondary_engine="qwen3-asr-1.7b",
             )
 

@@ -653,7 +653,6 @@ def _runtime_code_identity(root: Path | None = None) -> dict[str, Any]:
     project = (root or Path(__file__).resolve().parents[2]).resolve()
     candidates = [
         *sorted((project / "src" / "zh_asr").rglob("*.py")),
-        *sorted((project / "runtime").rglob("*.py")),
         *sorted((project / "configs" / "model-locks").glob("*.json")),
         *sorted(project.glob("requirements*.txt")),
         project / "pyproject.toml",

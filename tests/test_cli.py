@@ -45,7 +45,6 @@ class CliTests(unittest.TestCase):
     def test_gpu_cli_supervisor_passes_live_token_to_worker(self):
         from zh_asr.__main__ import _supervise_gpu_cli
         from zh_asr.gpu_broker import GPU_BROKER_CHILD_TOKEN_ENV
-        from zh_asr.process_control import PROCESS_TOKEN_ENV
 
         captured = {}
 
@@ -95,8 +94,6 @@ class CliTests(unittest.TestCase):
             "live-asr-token",
         )
         self.assertNotIn("ZH_ASR_GPU_BROKER_LEASE_HELD", captured["env"])
-        self.assertTrue(captured["env"][PROCESS_TOKEN_ENV].startswith("chineseasr-cli-"))
-        self.assertIn(PROCESS_TOKEN_ENV, captured["env"]["WSLENV"].split(":"))
         self.assertEqual(
             captured["command"][:3],
             [sys.executable, "-m", "zh_asr"],
@@ -153,19 +150,12 @@ class CliTests(unittest.TestCase):
         ), patch(
             "zh_asr.__main__.terminate_process_tree",
             side_effect=lambda process: terminated.append(process.pid),
-        ), patch("zh_asr.__main__.terminate_wsl_processes") as cleanup_wsl:
+        ):
             with self.assertRaises(GpuBrokerLeaseLost):
-                with patch(
-                    "zh_asr.__main__._cli_wsl_distributions",
-                    return_value=("Ubuntu",),
-                ):
-                    _supervise_gpu_cli(["transcribe", "note.wav"])
+                _supervise_gpu_cli(["transcribe", "note.wav"])
 
         self.assertEqual(terminated, [1234])
         self.assertFalse(state["lease"].completed)
-        self.assertEqual(cleanup_wsl.call_count, 2)
-        self.assertEqual(cleanup_wsl.call_args.args[0], ("Ubuntu",))
-        self.assertTrue(cleanup_wsl.call_args.args[1].startswith("chineseasr-cli-"))
 
     def test_gpu_cli_supervisor_preserves_failed_worker_after_lease_reclamation(self):
         from zh_asr.__main__ import _supervise_gpu_cli
@@ -197,9 +187,7 @@ class CliTests(unittest.TestCase):
 
                 with patch("zh_asr.__main__.GpuBrokerLease", return_value=lease), patch(
                     "zh_asr.__main__.subprocess.Popen", return_value=Process(),
-                ), patch("zh_asr.__main__.terminate_process_tree") as terminate, patch(
-                    "zh_asr.__main__.terminate_wsl_processes",
-                ):
+                ), patch("zh_asr.__main__.terminate_process_tree") as terminate:
                     self.assertEqual(_supervise_gpu_cli(["strict", "bad.m4a"]), 1)
                 terminate.assert_not_called()
 
@@ -287,36 +275,6 @@ class CliTests(unittest.TestCase):
             ["lease_enter", "wait", "terminate", "lease_release"],
         )
 
-    def test_cli_wsl_cleanup_scope_follows_selected_engine_runtime(self):
-        from zh_asr.__main__ import _cli_wsl_distributions
-
-        self.assertEqual(
-            ("Ubuntu",),
-            _cli_wsl_distributions(
-                [
-                    "strict",
-                    "sample.wav",
-                    "--primary-engine",
-                    "fireredasr2-llm",
-                    "--secondary-engine",
-                    "qwen3-asr-1.7b",
-                ]
-            ),
-        )
-        self.assertEqual(
-            (),
-            _cli_wsl_distributions(
-                [
-                    "strict",
-                    "sample.wav",
-                    "--primary-engine",
-                    "qwen3-asr-1.7b",
-                    "--secondary-engine",
-                    "sensevoice",
-                ]
-            ),
-        )
-
     def run_cli(self, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.update(
@@ -351,32 +309,6 @@ class CliTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Audio file not found", result.stderr)
-
-    def test_transcribe_cli_passes_explicit_paraformer_preset_speaker_count_without_loading_model(self):
-        from zh_asr.__main__ import main
-
-        paths = {
-            "markdown": Path("out.md"),
-            "json": Path("out.raw.json"),
-            "objective_outcome": "speech_transcribed",
-        }
-        with patch("zh_asr.__main__.transcribe_audio", return_value=paths) as transcribe:
-            returncode = main(
-                [
-                    "transcribe",
-                    "not-read.wav",
-                    "--engine",
-                    "paraformer",
-                    "--preset-spk-num",
-                    "2",
-                    "--device",
-                    "cpu",
-                ]
-            )
-
-        self.assertEqual(returncode, 0)
-        self.assertEqual(transcribe.call_args.kwargs["engine"], "paraformer")
-        self.assertEqual(transcribe.call_args.kwargs["preset_spk_num"], 2)
 
     def test_transcribe_cli_exit_code_follows_objective_execution_without_changing_artifacts(self):
         import contextlib
@@ -421,19 +353,6 @@ class CliTests(unittest.TestCase):
                         self.assertIn(f"{label}: {paths[key]}", stdout.getvalue())
                         self.assertEqual(paths[key].read_bytes(), artifacts[key])
                     self.assertIn(f"Objective: {paths['objective_outcome']}", stdout.getvalue())
-
-    def test_preset_speaker_count_is_not_accepted_by_default_engine(self):
-        result = self.run_cli(
-            "transcribe",
-            "not-read.wav",
-            "--preset-spk-num",
-            "2",
-            "--device",
-            "cpu",
-        )
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("only by explicit paraformer", result.stderr)
 
     def test_strict_missing_audio_fails_clearly_before_model_load(self):
         result = self.run_cli("strict", "missing.wav", "--device", "cpu")

@@ -80,65 +80,6 @@ $cliOutput = @(& $pwsh -NoProfile -File (Join-Path $PSScriptRoot 'Invoke-NoProxy
             self.assertEqual(data["cliExit"], 7)
             self.assertEqual(data["cliOutput"], ["fixture-output"])
 
-    def test_setup_firered_restores_environment_and_passes_bash_stdin(self):
-        pwsh = shutil.which("pwsh")
-        if not pwsh:
-            self.skipTest("PowerShell is required for FireRed setup testing")
-        with tempfile.TemporaryDirectory(prefix="firered-setup-") as directory:
-            root = Path(directory)
-            (root / "scripts").mkdir()
-            for name in ("setup-firered.ps1", "Invoke-NoProxy.ps1"):
-                shutil.copy2(PROJECT_ROOT / "scripts" / name, root / "scripts" / name)
-            (root / "requirements-firered.txt").touch()
-            runner = root / "run.ps1"
-            runner.write_text("""
-param([string]$Codes, [string]$OutFile)
-$ErrorActionPreference = 'Stop'
-$keys = 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy','NO_PROXY','no_proxy'
-foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key, "fixture-$key", 'Process') }
-Remove-Item -LiteralPath Env:ALL_PROXY
-[Environment]::SetEnvironmentVariable('HTTPS_PROXY', '', 'Process')
-function Snapshot { @($keys | ForEach-Object { [pscustomobject]@{ name=$_; present=Test-Path -LiteralPath "Env:$_"; value=[Environment]::GetEnvironmentVariable($_,'Process') } }) }
-$before = Snapshot
-$global:FixtureCalls = [System.Collections.Generic.List[object]]::new()
-$global:FixturePlan = @($Codes -split ',' | ForEach-Object { [int]$_ })
-function global:wsl.exe {
-  $text = @($input) -join "`n"
-  $global:FixtureCalls.Add([pscustomobject]@{ args=@($args); stdin=$text; env=@(Snapshot) })
-  $global:LASTEXITCODE = $global:FixturePlan[$global:FixtureCalls.Count - 1]
-  if ($global:FixtureCalls.Count -eq 1) { 'firered-wsl-ok' }
-  elseif ($global:FixtureCalls.Count -eq 3) { '/home/fixture' }
-}
-$caught = ''
-try { . (Join-Path $PSScriptRoot 'scripts\\setup-firered.ps1') -Distro 'Fixture Ubuntu' -InstallRoot '~/fixture' } catch { $caught = $_.Exception.Message }
-[pscustomobject]@{ before=$before; after=@(Snapshot); calls=@($global:FixtureCalls.ToArray()); caught=$caught; bash=$Bash; noProxy=$script:NoProxyValue } | ConvertTo-Json -Depth 7 -Compress | Set-Content -LiteralPath $OutFile -Encoding utf8
-""", encoding="utf-8-sig")
-            for plan, count, error in (((7, 0, 0), 1, "failed to start"), ((0, 7, 0), 2, "exit code 7"), ((0, 0, 0), 3, "")):
-                with self.subTest(plan=plan):
-                    log = root / "result.json"
-                    result = subprocess.run([pwsh, "-NoProfile", "-File", str(runner), "-Codes", ",".join(map(str, plan)), "-OutFile", str(log)],
-                                            capture_output=True, text=True, encoding="utf-8", timeout=30)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    data = json.loads(log.read_text(encoding="utf-8-sig"))
-                    self.assertEqual(data["after"], data["before"])
-                    self.assertEqual(len(data["before"]), 8)
-                    self.assertTrue(any(not entry["present"] for entry in data["before"]))
-                    self.assertTrue(any(entry["present"] and entry["value"] == "" for entry in data["before"]))
-                    self.assertEqual(len(data["calls"]), count)
-                    self.assertIn(error, data["caught"])
-                    if not error:
-                        self.assertEqual(data["caught"], "")
-                        self.assertIn("'/home/fixture/fixture/.venv/bin/python'", result.stdout)
-                    expected = [["-d", "Fixture Ubuntu", "--", "sh", "-lc", "printf firered-wsl-ok"],
-                                ["-d", "Fixture Ubuntu", "--", "bash", "-s", "--"],
-                                ["-d", "Fixture Ubuntu", "--", "sh", "-lc", 'printf %s "$HOME"']]
-                    for index, call in enumerate(data["calls"]):
-                        self.assertEqual(call["args"], expected[index])
-                        self.assertEqual(call["stdin"], data["bash"] if index == 1 else "")
-                        for entry in call["env"]:
-                            self.assertEqual(entry["value"], data["noProxy"] if entry["name"] in ("NO_PROXY", "no_proxy") else None)
-                            self.assertEqual(entry["present"], entry["name"] in ("NO_PROXY", "no_proxy"))
-
     def test_windows_setup_stops_on_failure_and_restores_proxy_environment(self):
         pwsh = shutil.which("pwsh")
         if not pwsh:
@@ -231,36 +172,6 @@ exit $code
         self.assertIn("Qwen\\Qwen3-ASR-1.7B", script)
         self.assertIn("$LASTEXITCODE", script)
 
-    def test_download_models_prefetches_firered_without_windows_warmup(self):
-        script = (PROJECT_ROOT / "scripts" / "download-models.ps1").read_text(encoding="utf-8")
-
-        self.assertIn("FireRedTeam/FireRedASR2-LLM", script)
-        self.assertIn("FireRedRevision", script)
-        self.assertIn("revision=os.environ['ZH_ASR_FIRERED_REVISION']", script)
-        self.assertIn("models\\firered\\FireRedASR2-LLM", script)
-        self.assertIn("MODEL_RECEIPT.json", script)
-        self.assertIn("Get-Sha256Hex", script)
-        self.assertIn("[System.Security.Cryptography.SHA256]::Create()", script)
-        self.assertIn("[System.IO.FileOptions]::SequentialScan", script)
-        self.assertIn("'Qwen2-7B-Instruct/model-00001-of-00004.safetensors'", script)
-        self.assertIn("Select-Object -Unique", script)
-        self.assertIn("ConvertTo-Json -Depth 5 -Compress", script)
-        self.assertIn("Move-Item -LiteralPath $ReceiptTempPath", script)
-        self.assertIn("if ($Engine -eq 'fireredasr2-llm')", script)
-        self.assertIn("exit 0", script)
-
-    def test_setup_firered_matches_registry_layout_and_pins_runtime(self):
-        script = (PROJECT_ROOT / "scripts" / "setup-firered.ps1").read_text(encoding="utf-8")
-
-        self.assertIn("/opt/chineseasr/firered", script)
-        self.assertIn("models\\firered\\FireRedASR2S", script)
-        self.assertIn("4e7d9aaf4482a47cec1724807026b9b151926eb5", script)
-        self.assertIn("2.10.0+cu128", script)
-        self.assertIn('VENV_DIR="`$INSTALL_ROOT/.venv"', script)
-        self.assertIn("checkout --detach FETCH_HEAD", script)
-        self.assertIn('PYTHONPATH="`$SOURCE_DIR"', script)
-        self.assertNotIn("pip install --no-deps -e", script)
-
     def test_transcribe_folder_uses_no_proxy_batch_cli_and_force_flag(self):
         script = (PROJECT_ROOT / "scripts" / "transcribe-folder.ps1").read_text(encoding="utf-8")
 
@@ -294,54 +205,6 @@ exit $code
         self.assertIn("--cache-dir", script)
         self.assertIn("$env:ZH_ASR_WRAPPER = 'scripts\\benchmark.ps1'", script)
         self.assertIn("$LASTEXITCODE", script)
-
-    def test_offline_runtime_bundle_is_ignored_but_source_files_are_trackable(self):
-        gitignore = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
-
-        self.assertIn("offline/wheelhouse/", gitignore)
-        self.assertIn("offline/current/", gitignore)
-        self.assertIn("offline/staging-*/", gitignore)
-        self.assertNotIn("offline/manifests/", gitignore)
-
-    def test_export_lock_script_pins_both_installed_runtimes(self):
-        script = (PROJECT_ROOT / "scripts" / "export-lock.ps1").read_text(encoding="utf-8")
-
-        self.assertIn("pip list --format=freeze", script)
-        self.assertIn("local-chinese-asr", script)
-        self.assertIn("windows-requirements.txt", script)
-        self.assertIn("linux-requirements.txt", script)
-        self.assertIn("versions.json", script)
-
-    def test_build_wheelhouse_script_prepares_both_platforms_as_wheels(self):
-        script = (PROJECT_ROOT / "scripts" / "build-wheelhouse.ps1").read_text(encoding="utf-8")
-
-        self.assertIn("download.pytorch.org/whl/cu128", script)
-        self.assertIn("pip download", script)
-        self.assertIn("pip wheel", script)
-        self.assertIn("windows-requirements.txt", script)
-        self.assertIn("linux-requirements.txt", script)
-        self.assertIn("SendToRecycleBin", script)
-
-    def test_verify_wheelhouse_script_uses_bundle_hash_verifier(self):
-        script = (PROJECT_ROOT / "scripts" / "verify-wheelhouse.ps1").read_text(encoding="utf-8")
-
-        self.assertIn("offline_bundle.py", script)
-        self.assertIn("'verify'", script)
-        self.assertIn("'seal'", script)
-        self.assertIn("throw", script)
-
-    def test_install_offline_script_verifies_then_installs_without_index(self):
-        script = (PROJECT_ROOT / "scripts" / "install-offline.ps1").read_text(encoding="utf-8")
-
-        self.assertIn("verify-wheelhouse.ps1", script)
-        self.assertIn("--no-index", script)
-        self.assertIn("--only-binary=:all:", script)
-        self.assertIn("--find-links", script)
-        self.assertIn("windows-requirements.txt", script)
-        self.assertIn("linux-requirements.txt", script)
-        self.assertIn("pip check", script)
-        self.assertIn("$env:PYTHONPATH", script)
-        self.assertIn("zh_asr doctor", script)
 
     def test_asr_smart_script_starts_local_api_submits_jobs_and_returns_status(self):
         script = (PROJECT_ROOT / "scripts" / "asr-smart.ps1").read_text(encoding="utf-8")
@@ -393,7 +256,7 @@ exit $code
             self.skipTest("PowerShell is required for wrapper behavior testing")
         with tempfile.TemporaryDirectory(prefix="smoke-wrappers-") as directory:
             root = Path(directory)
-            for name in ("smoke-asr-smart.ps1", "smoke-evidence-asr.ps1", "Invoke-NoProxy.ps1"):
+            for name in ("smoke-asr-smart.ps1", "Invoke-NoProxy.ps1"):
                 shutil.copy2(PROJECT_ROOT / "scripts" / name, root / name)
             audio = root / "中文 录音[1].wav"
             audio.write_bytes(b"fixture")
@@ -407,7 +270,7 @@ exit $code
 $keys = 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'
 foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key, "fixture-$key", 'Process') }
 $before = @($keys | ForEach-Object { [Environment]::GetEnvironmentVariable($_, 'Process') })
-$rows = foreach ($name in 'smoke-asr-smart.ps1', 'smoke-evidence-asr.ps1') {
+$rows = foreach ($name in 'smoke-asr-smart.ps1') {
   foreach ($inputName in 'missing.wav', '中文 录音[1].wav') {
     $global:CapturedAudio = $null
     $message = ''
@@ -423,7 +286,7 @@ $rows = foreach ($name in 'smoke-asr-smart.ps1', 'smoke-evidence-asr.ps1') {
                                     capture_output=True, text=True, encoding="utf-8", timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             data = json.loads(result.stdout)
-            self.assertEqual(len(data["rows"]), 4)
+            self.assertEqual(len(data["rows"]), 2)
             for row in data["rows"]:
                 with self.subTest(wrapper=row["wrapper"], audio=row["input"]):
                     self.assertEqual(row["proxies"], data["before"])
@@ -434,23 +297,6 @@ $rows = foreach ($name in 'smoke-asr-smart.ps1', 'smoke-evidence-asr.ps1') {
                     else:
                         self.assertEqual(row["audio"], str(audio))
                         self.assertEqual(row["message"], "fixture-stop")
-
-    def test_evidence_smoke_uses_canonical_pair_and_verifies_every_chunk(self):
-        script = (PROJECT_ROOT / "scripts" / "smoke-evidence-asr.ps1").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertIn("[Parameter(Mandatory = $true)]", script)
-        self.assertIn("-Mode long-strict", script)
-        self.assertIn("-PrimaryEngine fireredasr2-llm", script)
-        self.assertIn("-SecondaryEngine qwen3-asr-1.7b", script)
-        self.assertIn("evidence_status -ne 'verified'", script)
-        self.assertIn("'receipt'", script)
-        self.assertIn("engine_failure", script)
-        self.assertIn("llm_initial_load_dtype", script)
-        self.assertIn("portable bundle receipt reference", script)
-        self.assertIn("IsPathRooted", script)
-        self.assertIn("-Force", script)
 
     def test_strict_wrapper_routes_through_smart_service_and_gpu_broker(self):
         script = (PROJECT_ROOT / "scripts" / "strict.ps1").read_text(encoding="utf-8")

@@ -22,22 +22,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(spec.punc_model, "ct-punc")
         self.assertIsNone(spec.spk_model)
 
-    def test_paraformer_is_an_explicit_timestamped_anonymous_diarization_profile(self):
-        from zh_asr.config import get_engine_spec
-
-        spec = get_engine_spec("paraformer")
-
-        self.assertEqual(spec.adapter, "funasr")
-        self.assertEqual(spec.role, "baseline")
-        self.assertEqual(
-            spec.model,
-            "iic/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
-        )
-        self.assertEqual(spec.options["model_revision"], "v2.0.4")
-        self.assertEqual(spec.vad_model, "fsmn-vad")
-        self.assertEqual(spec.punc_model, "ct-punc")
-        self.assertEqual(spec.spk_model, "cam++")
-
     def test_unknown_engine_raises_clear_error(self):
         from zh_asr.config import get_engine_spec
 
@@ -86,20 +70,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(spec.language, "Chinese")
         self.assertEqual(spec.options["dtype"], "bfloat16")
         self.assertEqual(spec.options["max_new_tokens"], 1024)
-
-    def test_firered_is_registered_as_optional_forensic_primary(self):
-        from zh_asr.config import get_engine_spec, load_model_config
-
-        config = load_model_config()
-        spec = get_engine_spec("fireredasr2-llm", config=config)
-
-        self.assertEqual(config.strict_primary_engine, "qwen3-asr-1.7b")
-        self.assertEqual(spec.adapter, "firered-worker")
-        self.assertEqual(spec.role, "lexical_primary")
-        self.assertEqual(spec.model, "FireRedTeam/FireRedASR2-LLM")
-        self.assertEqual(spec.options["max_audio_sec"], 40)
-        self.assertEqual(spec.options["recommended_chunk_sec"], 35)
-        self.assertEqual(spec.options["batch_size"], 1)
 
     def test_same_adapter_model_can_be_added_without_code_changes(self):
         from zh_asr.config import get_engine_spec, load_model_config

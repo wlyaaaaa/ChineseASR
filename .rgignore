@@ -8,10 +8,6 @@ __pycache__/
 /outputs/
 /eval/corpus/
 /eval/runs/
-/offline/wheelhouse/
-/offline/current/
-/offline/staging-*/
-/offline/previous-*/
 /build/
 /dist/
 *.log

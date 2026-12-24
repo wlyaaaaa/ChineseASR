@@ -23,7 +23,9 @@ class ModelLifecycleTests(unittest.TestCase):
         original = load_model_config()
         self.path = self.root / 'configs' / 'models.yaml'
         self.path.parent.mkdir()
-        self.path.write_bytes(original.path.read_bytes())
+        self.path.write_text(original.path.read_text(encoding='utf-8').replace(
+            'profiles:\n', 'profiles:\n  candidate:\n    primary_engine: sensevoice\n    secondary_engine: qwen3-asr-1.7b\n'
+        ), encoding='utf-8')
         self.config = load_model_config(self.path)
 
     def fixture_lock(self):
@@ -87,7 +89,7 @@ class ModelLifecycleTests(unittest.TestCase):
                     'audit_needs_review': True, 'models': {'primary': primary, 'secondary': secondary}}
                     for i in range(5)]}
         left = report(self.config.strict_primary_engine, self.config.strict_secondary_engine, 0.2)
-        target = self.config.profiles['high_quality']
+        target = self.config.profiles['candidate']
         right = report(target['primary_engine'], target['secondary_engine'], 0.1)
         paths = self.root / 'baseline.json', self.root / 'candidate.json'
         for path, value in zip(paths, (left, right)):
@@ -128,10 +130,10 @@ class ModelLifecycleTests(unittest.TestCase):
     def test_activation_and_rollback_preserve_comments_and_unrelated_changes(self):
         paths = self.reports()
         before = self.path.read_text(encoding='utf-8')
-        receipt = activate_profile(self.config, 'high_quality', *paths)
+        receipt = activate_profile(self.config, 'candidate', *paths)
         self.assertEqual(receipt['status'], 'applied')
         current = load_model_config(self.path)
-        self.assertEqual(current.strict_primary_engine, 'fireredasr2-llm')
+        self.assertEqual(current.strict_primary_engine, 'sensevoice')
         text = self.path.read_text(encoding='utf-8')
         text += '\n# unrelated annotation after activation\n'
         self.path.write_text(text, encoding='utf-8')
@@ -147,5 +149,5 @@ class ModelLifecycleTests(unittest.TestCase):
             self.mutate(paths[1], lambda x: x[field].update(sha256='stale'))
             before = self.path.read_bytes()
             with self.assertRaises(ValueError):
-                activate_profile(self.config, 'high_quality', *paths)
+                activate_profile(self.config, 'candidate', *paths)
             self.assertEqual(self.path.read_bytes(), before)

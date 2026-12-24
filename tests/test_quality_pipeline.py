@@ -32,20 +32,16 @@ class QualityPipelineTests(unittest.TestCase):
         self.audio = wav(self.root / "audio.wav")
 
     def test_profile_and_explicit_engine_precedence(self):
-        self.assertEqual(resolve_profile(self.config, "high_quality"), ("fireredasr2-llm", "qwen3-asr-1.7b"))
-        self.assertEqual(resolve_profile(self.config, "high_quality", secondary="sensevoice"), ("fireredasr2-llm", "sensevoice"))
+        self.assertEqual(resolve_profile(self.config, "baseline"), ("qwen3-asr-1.7b", "sensevoice"))
+        self.assertEqual(resolve_profile(self.config, "baseline", "sensevoice", "qwen3-asr-1.7b"), ("sensevoice", "qwen3-asr-1.7b"))
         with self.assertRaises(ValueError):
             resolve_profile(self.config, "missing")
         with self.assertRaises(ValueError):
             resolve_profile(self.config, primary="sensevoice", secondary="sensevoice")
 
-    def test_profiles_supervise_correct_wsl_for_both_flag_forms(self):
-        from zh_asr.__main__ import _cli_wsl_distributions
-        for args in (["--profile", "high_quality"], ["--profile=high_quality"]):
-            self.assertEqual(_cli_wsl_distributions(["strict", "a.wav", *args]), ("Ubuntu",))
-
     def test_file_budget_includes_model_and_quality_limits(self):
-        self.assertEqual(chunk_budget(self.config, *resolve_profile(self.config, "high_quality")), 35)
+        limited = replace(self.config, alignment={"max_audio_sec": 35})
+        self.assertEqual(chunk_budget(limited, *resolve_profile(limited)), 35)
         self.assertEqual(chunk_budget(self.config, *resolve_profile(self.config, "baseline")), 60)
         self.assertFalse(needs_long_route(self.audio, self.config, *resolve_profile(self.config)))
 
@@ -57,23 +53,23 @@ class QualityPipelineTests(unittest.TestCase):
         self.assertEqual(core.call_args.args[0], self.audio)
 
     def test_long_entry_routes_before_loading_an_oversized_model(self):
-        audio = wav(self.root / "long.wav", 41)
+        audio = wav(self.root / "long.wav", 61)
         summary = SimpleNamespace(transcript_path=self.root/"transcript.md", audit_path=self.root/"audit.md",
             metrics_path=self.root/"metrics.json", manifest_path=self.root/"manifest.json",
             objective_outcome="speech_transcribed", evidence_status="verified", failed=0)
         core = Mock(side_effect=AssertionError("oversized audio reached short core"))
         with patch("zh_asr.long_audio.run_long_transcription", return_value=summary) as run:
-            result = transcribe_file(audio, out_dir=self.root, profile="high_quality", config=self.config, device="cpu", strict_fn=core)
+            result = transcribe_file(audio, out_dir=self.root, profile="baseline", config=self.config, device="cpu", strict_fn=core)
         self.assertEqual(result["resolved_mode"], "long-strict")
-        self.assertEqual(run.call_args.kwargs["chunk_sec"], 35)
+        self.assertEqual(run.call_args.kwargs["chunk_sec"], 60)
         self.assertIs(run.call_args.kwargs["config"], self.config)
         core.assert_not_called()
 
     def test_http_profile_route_and_channel_survive_request_identity(self):
-        audio = wav(self.root / "stereo.wav", 41, 2)
-        request = JobRequest.from_payload({"audio": str(audio), "profile": "high_quality", "channel_index": 1}, self.root)
+        audio = wav(self.root / "stereo.wav", 61, 2)
+        request = JobRequest.from_payload({"audio": str(audio), "profile": "baseline", "channel_index": 1}, self.root)
         self.assertEqual(request.mode, "long-strict")
-        self.assertEqual(request.to_dict()["profile"], "high_quality")
+        self.assertEqual(request.to_dict()["profile"], "baseline")
         self.assertEqual(request.to_dict()["channel_index"], 1)
         service = TranscriptionService(root=self.root, gpu_process_detector=lambda: [], autostart=False)
         command = service._build_command(request, self.root / "out")
@@ -127,7 +123,7 @@ class QualityPipelineTests(unittest.TestCase):
 
     def state(self, same=False):
         audit = self.root / "audit.json"
-        data = {"primary_engine": "fireredasr2-llm", "secondary_engine": "qwen3-asr-1.7b",
+        data = {"primary_engine": "candidate", "secondary_engine": "qwen3-asr-1.7b",
             "primary_text": "金额1.5万元", "secondary_text": "金额1.5万元" if same else "金额15万元",
             "final_text": "金额1.5万元", "needs_review": not same, "flags": []}
         audit.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -183,9 +179,9 @@ class LongBatchIntegrationTests(unittest.TestCase):
             root = Path(temp)
             inputs, outputs = root / 'in', root / 'out'
             inputs.mkdir()
-            wav(inputs / 'long.wav', 41)
-            config = replace(load_model_config(), quality={})
-            pair = resolve_profile(config, 'high_quality')
+            wav(inputs / 'long.wav', 61)
+            config = replace(load_model_config(), quality={"max_chunk_sec": 60})
+            pair = resolve_profile(config, 'baseline')
             def fake_many(audios, *, out_dirs, primary_engine, secondary_engine, **kwargs):
                 return [write_strict_bundle(audio_path=audio, out_dir=out,
                     primary_engine=primary_engine, primary_result={'text': '测试录音'},

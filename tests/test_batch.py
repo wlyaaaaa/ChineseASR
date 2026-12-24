@@ -290,7 +290,7 @@ class BatchTests(unittest.TestCase):
             input_dir.mkdir()
             (input_dir / "sample.wav").write_bytes(b"sample")
             config = load_model_config()
-            changed_config = replace(config, default_engine="paraformer")
+            changed_config = replace(config, default_engine="qwen3-asr-1.7b")
 
             first = run_batch(
                 input_dir,
