@@ -119,6 +119,9 @@ def read_transcript_readback(
         lookup_scope["matching_jobs"] += 1
 
         job_id = str(job.get("job_id") or "")
+        if request.get("channel_index") is not None:
+            _record_rejection(rejected, job_id, "selected_channel_only")
+            continue
         if job.get("status") not in (None, "succeeded"):
             if job.get("status") in {"queued", "pending", "running"}:
                 pending_jobs.append({"job_id": job_id, "status": str(job["status"])})
@@ -304,7 +307,8 @@ def _local_versions(snapshot, wanted, jobs, *, fallback=False):
                     yield {**item, "source_audio_sha256": digest}
                 continue
             job = indexed.get(path)
-            if job and (job.get("status") not in (None, "succeeded") or _normalize_sha256(job["request"]["audio_sha256"]) != digest
+            if job and (job.get("status") not in (None, "succeeded") or job["request"].get("channel_index") is not None
+                        or _normalize_sha256(job["request"]["audio_sha256"]) != digest
                         or fallback and obj["request"]["mode"] != "strict"):
                 continue
             job_info = job or {"job_id": str(path)}
@@ -498,6 +502,24 @@ def _stored_primary_matches(manifest, objective, transcript):
     return not remaining
 
 
+def _selected_local_channel(objective, directory, manifest=None):
+    """The source hash identifies the original, including when only one channel was processed."""
+    request = objective.get("request", {})
+    if request.get("channel_index") is not None:
+        return True
+    if request.get("mode") == "long-strict":
+        if manifest is None:
+            manifest = json.loads((directory / "manifest.json").read_bytes())
+        return manifest.get("channel_selection") is not None
+    if not objective.get("strict_receipt"):
+        return False
+    # Once a short job leaves jobs.json, only its bound engine provenance records this selection.
+    receipt, raw = _read_batch_record(objective["strict_receipt"], directory)
+    _, audit = _read_batch_record(json.loads(raw)["artifacts"]["audit_json"], Path(receipt["path"]).parent)
+    return any(item.get("provenance", {}).get("channel_selection") is not None
+               for item in json.loads(audit)["engine_evidence"])
+
+
 def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: Path, *, search=False) -> dict | None:
     """Retain validated long-form text without inventing sentence timestamps."""
     from .service import _long_manifest_evidence
@@ -507,6 +529,8 @@ def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: P
         manifest = json.loads(manifest_path.read_bytes())
         objective = json.loads(objective_path.read_bytes())
         if (manifest.get("audio_sha256") != digest or validate_objective_result(objective)
+                or job.get("request", {}).get("channel_index") is not None
+                or _selected_local_channel(objective, manifest_path.parent, manifest)
                 or objective["execution"]["status"] != "completed"
                 or objective["audio"]["raw_sha256"] != digest
                 or objective["idempotency_basis"]["source_audio_sha256"] != digest):
@@ -547,6 +571,8 @@ def _read_batch_candidates(root: Path, requested_hash: str, rejected: list, *, p
             objective_ref, data = _read_batch_record(outputs["objective_result"], path.parent)
             objective = json.loads(data)
             if (validate_objective_result(objective) or objective["execution"]["status"] != "completed"
+                    or identity.get("channel_index") is not None
+                    or _selected_local_channel(objective, Path(objective_ref["path"]).parent)
                     or objective["audio"]["raw_sha256"].lower() != requested_hash
                     or objective["idempotency_basis"]["source_audio_sha256"].lower() != requested_hash):
                 raise ValueError("batch_objective_invalid")
@@ -708,6 +734,8 @@ def _inspect_cloud_result_candidate(
     source_hash = str(result.get("source_audio_sha256") or "").strip().lower()
     if source_hash != requested_hash:
         return None, False, ""
+    if result.get("selected_channel") is not None:
+        return None, True, "selected_channel_only"
 
     expected = _CLOUD_RESULT_PURPOSES.get(str(result.get("schema") or ""))
     if expected is None:
@@ -980,6 +1008,11 @@ def _inspect_candidate(
         return None, "objective_sidecar_invalid"
     if objective["execution"]["status"] != "completed":
         return None, "objective_execution_not_completed"
+    try:
+        if _selected_local_channel(objective, objective_path.parent):
+            return None, "selected_channel_only"
+    except _INVALID_RECORD:
+        return None, "channel_provenance_unavailable"
 
     audio = objective.get("audio")
     if not isinstance(audio, Mapping):
