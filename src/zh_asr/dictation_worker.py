@@ -160,7 +160,7 @@ class ProcessDictationEngine:
             process.close()
 
     def _call(self, operation, argument=None, *, timeout=None, allow_start=True):
-        reap_timeout = 8.0 if allow_start else min(0.25, max(0, timeout or 0))
+        reap_timeout = 8.0 if allow_start else 1.0
         if allow_start:
             self._start()
         elif not self.is_ready:

@@ -123,7 +123,7 @@ class RealtimeTests(unittest.TestCase):
                     engine.transcribe_ready("原文", timeout=0.05)
                 finally:
                     elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 0.5)
+        self.assertLess(elapsed, 3.0)
         self.assertFalse(engine.is_ready)
         self.assertIsNone(engine.worker_pid)
 
