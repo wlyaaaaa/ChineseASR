@@ -14,6 +14,7 @@ import threading
 import time
 
 from .dictation_worker import DictationWorkerNotReady, ProcessDictationEngine, _engine_main
+from .gpu_broker import GpuBrokerConflict
 
 # Consecutive voices skip the weight transfers, without holding the GPU lease
 # long enough to stand in the way of dictation or other same-family work.
@@ -120,11 +121,18 @@ class RealtimeSession:
                                "partial" if any(not s["text"] for s in segments) else "completed")
         except Exception as error:
             timings[stage] = time.monotonic() - stage_started
-            result.update(state="not_ready" if isinstance(error, DictationWorkerNotReady) else "failed",
+            not_ready = isinstance(error, DictationWorkerNotReady)
+            result.update(state="not_ready" if not_ready else "failed",
+                          reason="not_ready" if not_ready else type(error).__name__,
                           error_type=type(error).__name__, message=str(error))
             result["coverage"]["status"] = "partial" if result["coverage"]["segments"] else "unknown"
-            # Input rejection preserves the hot worker; model failures reap it.
-            if stage != "prepare" or not self.engine.is_ready:
+            # A busy lease was refused before moving the prepared model off CPU.
+            if (stage == "activate" and isinstance(error, GpuBrokerConflict)
+                    and error.reason in {"gpu_lease_active", "ollama_session_active", "ollama_request_active"}
+                    and self.engine.is_ready):
+                result["reason"] = error.reason
+                self.parked = True
+            elif stage != "prepare" or not self.engine.is_ready:
                 self._prepared = False
                 self.parked = True
                 cleanup_started = time.monotonic()
