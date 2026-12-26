@@ -164,7 +164,7 @@ cd <repo-root>
 .\scripts\transcribe-folder.ps1 -InputDir C:\path\to\audio-folder
 ```
 
-批量输出通常沿用原目录名；仅重名冲突项使用独立结果目录，可从 `summary.md` 定位，移走冲突同伴后仍复用该目录续跑。
+批量输出通常沿用原目录名。重名、跨批同名、原音内容变化或重做时，程序会另选结果目录，实际位置见本轮 `summary.md`。移走同名文件后仍能续跑。重做失败保留上一份成功稿，反复重做按同一来源和识别用途轮换两个目录。用 `-Force` 可强制重做，普通续跑会核验输入、运行身份和成稿后再跳过。
 
 批量扫描会排除输入目录内的输出子目录；输出根与输入根相同或包含输入根时，在写入前报错。
 
@@ -252,6 +252,8 @@ ASR 使用 PCConfig 的 `vendor_key_copy.py` 只读本机副本，自行发送 H
 `outputs\cloud-jobs\auto-cloud-state.json` 保存停用状态。`python scripts/cloud-review-state.py status` 回执含 `enabled`、`free_until`、各自动路由模型的 `model_free_until`、`reason` 和 `failure_reason`；只读状态不查询账号额度。主动停用使用 `python scripts/cloud-review-state.py pause --reason "暂停原因"`，本人说恢复时用 `python scripts/cloud-review-state.py resume`；状态恢复与错误分类的规则归 [项目规则](AGENTS.md)。
 
 本地转写的 `quality.review.json` 标 `needs_review`、两引擎分歧、`[疑似]`、`provisional` 或作业的 `-Important` 标记会触发自动复核。本地 API 服务只在 `cloud.review.json` 标记 `pending_ai_session`，并把状态放入 `asr-smart.ps1 -Json` 的 `cloud_review` 字段；服务自身不上传。`asr-smart` 若先返回运行中，AI 应按 `next_status_command` 查询终态，再读取 `cloud_review`。处理该录音的 AI 会话读到待补跑状态后，执行侧车给出的 `asr-professional-cloud.ps1 -Audio <原音> -QualityReview`（重要录音改用 `-Important`）`-AutomaticReview -LocalOutDir <结果目录> -EvidenceStatus <本地状态> -Json`。停用或所选模型免费期到期时，本地只记录原因，不安排上传。
+
+指定 `-LocalOutDir` 时，先按原音 SHA-256 和声道核对本地结果。双路稿只读取回执绑定的审计文字，长稿按清单核对各块。无法核对时返回 `local_review_binding_invalid`，不上传。若云结果返回时本地稿已换版或移走，保留云结果，并用 `local_review_error` 说明未比对的原因，不写入其他稿件的复核记录。批量补跑及复用已有云稿时逐份执行相同核对，核对失败的作业在 `missing_source_jobs` 中列明原因。
 
 配置、音频检查或提示写入失败时，本地作业仍为 `succeeded`，原有 `cloud_review` 字段标 `failed` / `cloud_review_not_scheduled`，写明「云复核未安排成功」及异常原因；即使 `cloud.review.json` 未能写入，失败仍随作业历史保存，重启后可查询。本地稿保留，修好原因后可沿下面的批量或单次入口恢复；已恢复的侧车结果优先于历史失败提示。
 

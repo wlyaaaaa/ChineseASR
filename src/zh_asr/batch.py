@@ -127,9 +127,10 @@ def run_batch(
             audio_path.relative_to(input_root).as_posix().encode("utf-8")
         ).hexdigest()
         source_dir = output_root / (".source-" + source_hash)
+        legacy_dir = output_root / legacy_name
         item_dir = (
             source_dir if name_counts[legacy_name.casefold()] > 1 or source_dir.is_dir()
-            else output_root / legacy_name
+            else legacy_dir
         )
         try:
             identity = _batch_item_identity(
@@ -143,6 +144,7 @@ def run_batch(
                 cache_dir=cache_dir,
                 caller_binding=caller_binding,
             )
+            item_dir, objective_outcome = _batch_destination(item_dir, legacy_dir, identity, force)
         except OSError as exc:
             items_by_audio[audio_path] = BatchItem(
                 audio=audio_path, out_dir=item_dir, status="failed",
@@ -151,24 +153,15 @@ def run_batch(
             _append_failure(failed_path, audio_path, item_dir, exc)
             continue
 
-        if not force:
-            objective_outcome = _cached_item_objective_outcome(
-                item_dir,
-                identity,
-                mode=mode_key,
-                primary_engine=strict_primary,
-                secondary_engine=strict_secondary,
-                quick_engine=quick_engine,
+        if objective_outcome is not None:
+            items_by_audio[audio_path] = BatchItem(
+                audio=audio_path,
+                out_dir=item_dir,
+                status="skipped",
+                message="already complete",
+                objective_outcome=objective_outcome,
             )
-            if objective_outcome is not None:
-                items_by_audio[audio_path] = BatchItem(
-                    audio=audio_path,
-                    out_dir=item_dir,
-                    status="skipped",
-                    message="already complete",
-                    objective_outcome=objective_outcome,
-                )
-                continue
+            continue
         pending.append((audio_path, item_dir, identity))
 
     use_many = (
@@ -396,28 +389,77 @@ def _batch_item_identity(
     return identity
 
 
-def _cached_item_objective_outcome(
-    item_dir: Path,
-    identity: Mapping[str, Any],
-    *,
-    mode: str,
-    primary_engine: str,
-    secondary_engine: str,
-    quick_engine: str,
-) -> str | None:
-    state_path = item_dir / BATCH_ITEM_STATE_FILENAME
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+def _batch_destination(
+    original: Path, legacy: Path, identity: dict, force: bool
+) -> tuple[Path, str | None]:
+    # Pipeline writers replace individual files before the item receipt is committed.
+    # Never write over a previous batch or the latest complete rerun.
+    key = canonical_json_sha256({k: identity.get(k) for k in (
+        "audio_path", "audio_sha256", "mode", "engine", "primary_engine",
+        "secondary_engine", "caller_binding_sha256", "channel_index",
+    )})
+    slots = [original.parent / f".batch-{key}-{i}" for i in (0, 1)]
+    receipts = []
+    # Adding a same-name neighbour must not hide an earlier unsuffixed result.
+    for directory in {*slots, original, legacy}:
+        if force and directory not in slots:
+            continue
+        path = directory / BATCH_ITEM_STATE_FILENAME
+        try:
+            receipts.append((path.stat().st_mtime_ns, path))
+        except FileNotFoundError:
+            continue
+    keep = None
+    for _, path in sorted(receipts, reverse=True):
+        try:
+            state = json.loads(path.read_bytes())
+        except (UnicodeError, json.JSONDecodeError):
+            continue
+        saved = state.get("identity") if isinstance(state, dict) else None
+        if not isinstance(saved, dict):
+            continue
+        # A different runtime is not reusable but may still own the last good copy.
+        if saved != identity and (keep is not None or path.parent not in slots):
+            continue
+        outcome = _cached_item_objective_outcome(state, saved)
+        if outcome is not None:
+            if not force and saved == identity:
+                return path.parent, outcome
+            if path.parent in slots:
+                keep = keep or path.parent
+                if force:
+                    break
+    # A partial long manifest alone cannot establish a caller binding.
+    if (not identity.get("caller_binding_sha256")
+            and not (original / BATCH_ITEM_STATE_FILENAME).exists()
+            and not any(p.exists() for p in slots)):
+        manifest = original / "manifest.json"
+        if not manifest.exists():
+            if not any(original.glob("*.objective-result.json")):
+                return original, None
+        else:
+            from .long_audio import _load_manifest
+            partial = _load_manifest(manifest) or {}
+            if (identity["mode"] == "strict" and partial.get("evidence_status") != "verified"
+                    and partial.get("audio") == identity["audio_path"]
+                    and partial.get("audio_sha256") == identity["audio_sha256"]
+                    and partial.get("resolved_primary_engine") == identity.get("primary_engine")
+                    and partial.get("resolved_secondary_engine") == identity.get("secondary_engine")
+                    and not partial.get("channel_selection")):
+                return original, None
+    return (slots[1] if keep == slots[0] else slots[0]), None
+
+
+def _cached_item_objective_outcome(state: dict, identity: dict) -> str | None:
+    if state.get("schema") != BATCH_ITEM_STATE_SCHEMA:
         return None
-    if not isinstance(state, dict) or state.get("schema") != BATCH_ITEM_STATE_SCHEMA:
-        return None
-    saved_identity = state.get("identity")
-    if not isinstance(saved_identity, dict) or dict(saved_identity) != dict(identity):
-        return None
-    saved_identity_hash = saved_identity.get("identity_sha256")
+    mode = identity.get("mode")
+    primary_engine = identity.get("primary_engine")
+    secondary_engine = identity.get("secondary_engine")
+    quick_engine = identity.get("engine")
+    saved_identity_hash = identity.get("identity_sha256")
     identity_without_hash = {
-        key: value for key, value in saved_identity.items() if key != "identity_sha256"
+        key: value for key, value in identity.items() if key != "identity_sha256"
     }
     if saved_identity_hash != canonical_json_sha256(identity_without_hash):
         return None
