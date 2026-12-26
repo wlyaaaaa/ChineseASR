@@ -328,7 +328,7 @@ def _local_text(path, obj, digest, job, fallback):
         return
     mode = obj["request"]["mode"]
     if mode == "long-strict":
-        return _long_text(path, obj, digest, job)
+        return _long_text(path, obj, digest, job, search=not fallback)
     if mode not in ("quick", "strict") or obj["transcript_available"] is not True:
         return
     raw = next((r for r in obj["raw_artifacts"] if r["role"] == "lexical_primary"), None)
@@ -363,23 +363,38 @@ def _local_text(path, obj, digest, job, fallback):
         row["text"] = _body(final)
         row["artifact"]["receipt"] = receipt
         _strict_timing(path.parent, row, obj)
-    elif _body(final) != row["text"]:
-        return
+    else:
+        from .audit import _markdown_field
+        header, _, body = final.read_text(encoding="utf-8").partition("\n## Transcript\n")
+        if body.strip() != row["text"]:
+            return
+        if (row["evidence_status"] == "unknown" and len(obj["raw_artifacts"]) == 1
+                and _markdown_field(header, "Evidence status") == "not_applicable"
+                and _markdown_field(header, "Engine") == row["engine"] == obj["request"].get("engine")
+                and _markdown_field(header, "Objective result") == path.name
+                and _markdown_field(header, "Objective outcome") == row["objective_outcome"]):
+            row["evidence_status"] = "not_applicable"
     row["artifact"]["transcript"] = {"path": str(final)}
     return row
 
 
-def _long_text(path, obj, digest, job):
+def _long_text(path, obj, digest, job, *, search):
     from .audio_outcome import long_transcript_available
     manifest, final = path.parent / "manifest.json", path.parent / "transcript.md"
     data = json.loads(manifest.read_bytes())
     if (data.get("channel_selection") or data["run_fingerprint"] != obj["request"]["run_fingerprint"]
             or not long_transcript_available(obj)):
         return
-    row = _read_long_transcript({**job, "outputs": dict(manifest=manifest, transcript=final)}, digest, path)
+    row = _read_long_transcript({**job, "outputs": dict(manifest=manifest, transcript=final)}, digest, path, search=search)
     if not row:
         return
-    sections = re.split(r"(?m)^### (chunk-\d+) \[.*?\]\s*", _body(final))
+    body = _body(final)
+    if row["evidence_status"] == "unavailable":
+        row["artifact"]["unreviewed"] = True
+        row["text"] = re.sub(r"(?m)^### chunk-\d+ \[.*?\]\n\n", "", body)
+        row["quality"].update(status="unknown", needs_review=True)
+        row["selection_reason"] = "Retained whole text matches the primary engine. Unreviewed, no sentence timing."
+    sections = re.split(r"(?m)^### (chunk-\d+) \[.*?\]\s*", body)
     texts, previous = [], ""
     for chunk, child, key, body in zip(data["chunks"], obj["children"], sections[1::2], sections[2::2], strict=True):
         outputs = chunk["outputs"]
@@ -398,7 +413,7 @@ def _long_text(path, obj, digest, job):
             return
         previous = raw
         texts.append(text)
-    return {**row, "text": "\n".join(texts)}
+    return row if "text" in row else {**row, "text": "\n".join(texts)}
 
 
 def _strict_timing(root, row, obj):
@@ -447,7 +462,43 @@ def _read_file_job_snapshot(snapshot: Path, digest: str, indexed=None) -> dict |
         return None
 
 
-def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: Path) -> dict | None:
+def _stored_primary_matches(manifest, objective, transcript):
+    """Verify an existing whole document independently of the second engine's semantic verdict."""
+    from . import audit
+    from .long_audio import ChunkSpec, _fmt_ms, _globalize_chunk_objective
+    if (manifest["prepared_audio"]["source_sha256"] != objective["audio"]["raw_sha256"]
+            or manifest["audio_size_bytes"] != objective["audio"]["size_bytes"] or not manifest["run_fingerprint"]
+            or manifest["prepared_audio"]["derivative_sha256"] != manifest["prepared_audio_sha256"]):
+        return False
+    remaining = _body(transcript)
+    for chunk, child in zip(manifest["chunks"], objective["children"], strict=True):
+        outputs = chunk["outputs"]
+        spec = ChunkSpec(chunk["chunk_id"], chunk["index"], chunk["start_ms"], chunk["end_ms"], Path(chunk["audio_path"]))
+        saved = json.loads(Path(outputs["objective_result"]).read_bytes())
+        paths, failures = audit._strict_bundle_paths(outputs)
+        if (failures or chunk["status"] != "succeeded" or child["chunk_id"] != spec.chunk_id
+                or saved["audio"]["raw_sha256"] != saved["idempotency_basis"]["source_audio_sha256"]
+                or _globalize_chunk_objective(dict(saved, chunk_id=spec.chunk_id), spec) != child):
+            return False
+        receipt = json.loads(paths["receipt"].read_bytes())
+        report = json.loads(paths["audit_json"].read_bytes())
+        roles = {item["role"]: item for item in report["engine_evidence"]}
+        primary = roles["lexical_primary"]
+        raw = json.loads(paths["primary_json"].read_bytes())
+        text = _body(paths["final"])
+        section = f"### {spec.chunk_id} [{_fmt_ms(spec.start_ms)} - {_fmt_ms(spec.end_ms)}]\n\n{text}"
+        if (audit._validate_bundle_receipt(paths, receipt) or audit._validate_audit_projection(
+                paths=paths, audit=report, review=json.loads(paths["review_json"].read_bytes()), by_role=roles, receipt=receipt)
+                or audit._strict_identity_error(primary, raw, paths["primary_json"], manifest["resolved_primary_engine"])
+                or primary["execution_status"] != "succeeded" or primary.get("error") or audit._raw_error_text(raw)
+                or primary["text"] != extract_text(raw)
+                or not text or strip_audit_markers(text).strip() != extract_text(raw) or not remaining.startswith(section)):
+            return False
+        remaining = remaining[len(section):].lstrip("\n")
+    return not remaining
+
+
+def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: Path, *, search=False) -> dict | None:
     """Retain validated long-form text without inventing sentence timestamps."""
     from .service import _long_manifest_evidence
     try:
@@ -461,9 +512,10 @@ def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: P
                 or objective["idempotency_basis"]["source_audio_sha256"] != digest):
             return None
         evidence, failures = _long_manifest_evidence(str(manifest_path))
-        if evidence not in {"verified", "provisional"}:
-            return None
         transcript = _resolve_path(outputs["transcript"])
+        if evidence not in {"verified", "provisional"} and not (
+                search and evidence == "unavailable" and _stored_primary_matches(manifest, objective, transcript)):
+            return None
         if not transcript.read_text(encoding="utf-8").strip():
             return None
         refs = {}
@@ -526,6 +578,8 @@ def _read_batch_candidates(root: Path, requested_hash: str, rejected: list, *, p
                 if "alignment" in verified["artifact"] and quality.get("review", {}).get("status") == "unavailable":
                     verified["artifact"].pop("alignment")
                     verified.update(segments=[], total_segments=0, timed_segments=0)
+                if verified["artifact"].get("unreviewed"):
+                    quality.update(verified["quality"])
                 candidates.append({**verified, "quality": quality, "artifact": {**verified["artifact"], **artifact}})
                 continue
             if paths is not None:

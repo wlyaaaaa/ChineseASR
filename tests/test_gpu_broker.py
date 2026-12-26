@@ -32,6 +32,7 @@ class RecordingTransport:
                 "ok": True,
                 "token": payload["token"],
                 "owner": "chineseasr",
+                "expires_at": time.time() + payload["ttl_seconds"],
             }
         return {"ok": True}
 

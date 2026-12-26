@@ -94,7 +94,7 @@ API 入口由 `python -m zh_asr serve --host 127.0.0.1 --port 18666` 提供，�
 
 所有公开 CLI 和 smart/API 路径统一通过 LocalGpuBroker，并在 Broker 不可用或授权租约丢失时失败关闭。当前 Broker 按工作族判断冲突：同族 ASR 串行、同族 OCR 串行，ASR 与 OCR 可以并行；Ollama 重型请求/会话与两族互斥。旧 `allow_gpu_conflicts=true` / `scripts\asr-smart.ps1 -AllowGpuConflicts` 只保留为无机器级 Broker 嵌入场景的外部 CUDA 进程检测兼容字段，不能绕过正式 LocalGpuBroker。
 
-文件作业的监督进程先申请 120 秒短租约并持续续期，工作子进程必须携带 opaque token 验证 live lease，随后把 owner identity 绑定到自己的 Windows 进程创建身份。这样监督进程退出不会把仍存活的 worker 错当成可回收资源；同时 worker 上的进程句柄 watchdog 会在监督进程消失时终止该 worker。正常成功 worker 已退出时，Broker 可能先按进程身份回收租约，这一正常竞态不会伪装成 `gpu_broker_lost`；运行中真正的续租失败仍会立即终止对应进程树。正式 Broker 只协调已接入的 Ollama、LocalOCR 与 ChineseASR，不把 LM Studio 或任意未接入 CUDA 进程误报为已受管。
+文件作业的监督进程先申请 120 秒短租约并持续续期，工作子进程必须携带 opaque token 验证 live lease，随后把 owner identity 绑定到自己的 Windows 进程创建身份。这样监督进程退出不会把仍存活的 worker 错当成可回收资源；同时 worker 上的进程句柄 watchdog 会在监督进程消失时终止该 worker。正常成功 worker 已退出时，Broker 可能先按进程身份回收租约，这一正常竞态不会伪装成 `gpu_broker_lost`；首次接手、加载模型前核验及定时续期遇到超时或连接中断时，只用原租约和原进程身份再确认一次。首次接手须等有效回执才能开始计算，运行中重询必须在原已确认期限内完成。明确被拒、再次失败或回执不符时停止。首次申请不重试。正式 Broker 只协调已接入的 Ollama、LocalOCR 与 ChineseASR，不把 LM Studio 或任意未接入 CUDA 进程误报为已受管。
 
 当前机器是 RTX 5090D 32GB；Broker 的族内串行与 Ollama 互斥属于保守调度策略，不代表硬件不能并发。ASR/OCR 跨族并行是当前显式策略；未接入 Broker 的 CUDA 工作负载由调用者另行协调。
 

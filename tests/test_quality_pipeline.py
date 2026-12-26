@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 import wave
 from dataclasses import replace
@@ -161,14 +162,16 @@ class LeaseContinuityTests(unittest.TestCase):
         self.assertEqual(lease.renew_interval_seconds, 20)
 
     def test_inherited_verification_does_not_extend_an_orphan_for_six_hours(self):
-        from zh_asr.gpu_broker import verify_inherited_gpu_lease, _VERIFIED_WORKER_TOKEN
-        transport = Mock(return_value={"ok": True, "owner": "chineseasr-cli"})
-        context = _VERIFIED_WORKER_TOKEN.set("")
+        from zh_asr.gpu_broker import verify_inherited_gpu_lease, _VERIFIED_WORKER_LEASE
+        transport = Mock(return_value={
+            "ok": True, "owner": "chineseasr-cli", "token": "fixture-token", "expires_at": time.time() + 120,
+        })
+        context = _VERIFIED_WORKER_LEASE.set(None)
         try:
             self.assertEqual(verify_inherited_gpu_lease("fixture-token", transport=transport), "chineseasr-cli")
             self.assertEqual(transport.call_args.args[1]["ttl_seconds"], 120)
         finally:
-            _VERIFIED_WORKER_TOKEN.reset(context)
+            _VERIFIED_WORKER_LEASE.reset(context)
 
 
 class LongBatchIntegrationTests(unittest.TestCase):
