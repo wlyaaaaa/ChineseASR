@@ -405,7 +405,8 @@ def _local_text(path, obj, digest, job, fallback):
     if mode == "strict":
         from .audit import validate_strict_artifact_bundle
         receipt, data = _read_batch_record(obj["strict_receipt"], path.parent)
-        files = {k: path.parent / r["path"] for k, r in json.loads(data)["artifacts"].items()}
+        records = json.loads(data)["artifacts"]
+        files = {k: path.parent / r["path"] for k, r in records.items()}
         status, errors = validate_strict_artifact_bundle({**files, "receipt": receipt["path"]})
         if status not in ("verified", "provisional"):
             if not fallback and not job.get("artifact") and errors and all(
@@ -443,6 +444,11 @@ def _local_text(path, obj, digest, job, fallback):
                 and _markdown_field(header, "Objective outcome") == row["objective_outcome"]):
             row["evidence_status"] = "not_applicable"
     row["artifact"]["transcript"] = {"path": str(final)}
+    if (not fallback and mode == "strict" and status == "verified"
+            and records["primary_json"]["sha256"] == row["artifact"]["raw_json"]["sha256"]):
+        # The verified receipt binds the complete Markdown file, including its header.
+        ref = records["final"]
+        row["artifact"]["transcript"].update(sha256=ref["sha256"], size_bytes=ref["size_bytes"])
     return row
 
 

@@ -183,6 +183,8 @@ cd <repo-root>
 
 批量检索用 `zh_asr.transcript_readback.read_transcript_versions(jobs_snapshot, hashes)`，传入 `jobs.json` 路径和原音 SHA-256 集合。即使任务总表缺失，也会按该路径查找默认的 `outputs/batch/<条目>/batch-item.json` 和分批保存的 `outputs/batch/<批次>/<条目>/batch-item.json`。按原音返回各版独立的 `text`、`artifact`、`quality`、`coverage` 和 `segments`。只在同版文字和音频均能核对时提供句时，缺时间保留文字。快速稿可从与原始结果一致的稿件表头恢复“不适用双路校对”标记，保留原置信度。初版云端重要稿仅在完整符合当时专用格式时认定用途，不改变新任务的上传条件。
 
+多版检索中，已完整核验的双路短稿在 `artifact.transcript` 中带上回执所记整份 Markdown 文件的 `sha256` 和 `size_bytes`，可核对另稿自己的句时。
+
 长稿逐块核对回执和合并文字。双路校对未通过时，能独立核验的短稿引擎原文，以及逐节与同一主引擎原文、回执和来源一致的留存整篇长稿，仅作为 `artifact.unreviewed=true` 的未审线索供检索，无句时。缺少整稿不会用分块补拼。严格证据状态和任务复用条件不变。
 
 长稿的 `quality.status=sufficient` 表示分块汇总得到可用结果，`evidence_status=verified` 表示原始材料通过完整性校验。两者都不能证明逐字准确。另看同目录 `quality.review.json` 返回的 `quality.review.needs_review`，`true` 表示仍需复核，`null` 表示复核状态未知。
