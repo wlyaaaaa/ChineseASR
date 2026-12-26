@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import wave
+from concurrent.futures import Future
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, field
@@ -371,7 +372,7 @@ def _cloud_review_projection(outputs: Mapping[str, str], fallback: dict | None =
 
 
 ProcessRunner = Callable[[Job], ProcessResult]
-GpuProcessDetector = Callable[[], list[GpuProcess]]
+GpuProcessDetector = Callable[[], list[GpuProcess] | None]
 CurrentProcessIds = Callable[[], set[int]]
 GpuLeaseFactory = Callable[[str], object]
 
@@ -411,6 +412,7 @@ class TranscriptionService:
         self._fingerprints: dict[str, str] = {}
         self._queue: queue.Queue[str] = queue.Queue()
         self._lock = threading.RLock()
+        self._health_probe: Future[list[GpuProcess] | None] | None = None
         self._active_job_id: str | None = None
         self._processes: dict[str, subprocess.Popen] = {}
         self._stop_event = threading.Event()
@@ -739,7 +741,7 @@ class TranscriptionService:
                 if request.allow_gpu_conflicts
                 or broker_will_serialize
                 or not request.device.lower().startswith(("cuda", "gpu"))
-                else self._foreign_gpu_processes()
+                else self._foreign_gpu_processes() or []
             )
             job = self._new_job(request, conflicts=conflicts, fingerprint=fingerprint)
             self._jobs[job.job_id] = job
@@ -849,13 +851,29 @@ class TranscriptionService:
                 "error": self._persistence_error or None,
                 "failed_at": self._persistence_failed_at,
             }
-        conflicts = self._foreign_gpu_processes()
+            first = self._health_probe is None
+            if first:
+                self._health_probe = Future()
+            probe = self._health_probe
+        # Only overlapping health requests share a probe. Job checks stay independent.
+        if first:
+            try:
+                conflicts = self._foreign_gpu_processes()
+            except BaseException as error:
+                with self._lock:
+                    self._health_probe = None
+                probe.set_exception(error)
+                raise
+            with self._lock:
+                self._health_probe = None
+            probe.set_result(conflicts)
+        conflicts = probe.result()
         return {
             "status": "ok",
             "active_job_id": active_job.job_id if active_job else None,
             "active_job_status": active_job.status if active_job else None,
             "queue_length": queued,
-            "gpu_conflicts": [conflict.to_dict() for conflict in conflicts],
+            "gpu_conflicts": None if conflicts is None else [conflict.to_dict() for conflict in conflicts],
             "persistence": persistence,
         }
 
@@ -1270,12 +1288,15 @@ class TranscriptionService:
             ) from exc
         return ProcessResult(returncode=process.returncode, stdout=stdout, stderr=stderr)
 
-    def _foreign_gpu_processes(self) -> list[GpuProcess]:
+    def _foreign_gpu_processes(self) -> list[GpuProcess] | None:
         owned = self._current_process_ids()
+        processes = self._gpu_process_detector()
+        if processes is None:
+            return None
         managed_names = ("ollama", "llama-server")
         return [
             process
-            for process in self._gpu_process_detector()
+            for process in processes
             if process.pid not in owned
             and not any(name in process.process_name.lower() for name in managed_names)
         ]
@@ -1287,7 +1308,7 @@ class TranscriptionService:
             return pids
 
 
-def detect_gpu_processes() -> list[GpuProcess]:
+def detect_gpu_processes() -> list[GpuProcess] | None:
     try:
         completed = subprocess.run(
             [
@@ -1303,9 +1324,9 @@ def detect_gpu_processes() -> list[GpuProcess]:
             timeout=3,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
+        return None
     if completed.returncode != 0:
-        return []
+        return None
     processes = []
     for line in completed.stdout.splitlines():
         if not line.strip():

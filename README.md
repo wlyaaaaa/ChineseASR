@@ -445,6 +445,8 @@ API 会在 `outputs\api\jobs.json` 中以原子替换保存任务历史：服务
 后续新任务会被拒绝，直到一次后续状态写入成功恢复；命令已完成但终态历史不可持久时，
 job 不报告为成功，且转写输出文件可能已经存在。
 
+`GET /health` 的 `gpu_conflicts` 只列检测到的外部显卡计算进程。查询超时、工具缺失或退出失败时返回 `null`（未知），查询成功且未发现时返回 `[]`。同时到达的健康检查只共用正在进行的查询，结束后不复用。任务启动仍独立检查。
+
 所有公开 CLI 和 smart/API 路径都必须先取得 LocalGpuBroker 租约；Broker 不可用时任务失败关闭，不会退回到仅凭 `nvidia-smi` 判断后继续重型推理。当前机器策略按工作族协调：**ASR 与 OCR 可以并行，同一族任务串行，Ollama 重型请求/会话与 ASR、OCR 互斥**。因此活动的 LocalOCR 本身不是 ChineseASR 的阻断理由，阻断状态必须以 Broker 返回的实际 owner/reason 为准。
 
 默认 API 端口是 `18666`，刻意避开 LocalOCR 的 `18665`。旧客户端的 `-AllowGpuConflicts` / `allow_gpu_conflicts=true` 仍可被解析，但只影响没有机器级 Broker 的嵌入式外部 CUDA 进程检测，不能绕过本机 LocalGpuBroker。正式 Broker 只协调已接入它的 Ollama、LocalOCR 与 ChineseASR，不声称管理 LM Studio 等未接入进程。
