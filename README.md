@@ -32,11 +32,15 @@
 
 ```powershell
 .\scripts\dictation.ps1 -Mode Install  # 安装听写依赖、登录自启并立即启动
-.\scripts\dictation.ps1 -Mode Status
+.\scripts\dictation.ps1 -Mode Status  # 只查状态，installed 看任务是否已装，running 看当前会话有没有听写进程
 .\scripts\dictation.ps1 -Mode Stop
-.\scripts\dictation.ps1 -Mode Start
+Start-ScheduledTask -TaskName 'ChineseASR Dictation' -TaskPath '\'  # 任务已安装、听写进程已退出时，只恢复后台托盘
+.\scripts\dictation.ps1 -Mode Start  # 等同按一次 Win+H，切换小窗和录音
+.\scripts\dictation.ps1 -Mode Restart  # 重启听写进程后触发录音
 .\scripts\dictation.ps1 -Mode Uninstall  # 移除登录自启，保留项目和模型
 ```
+
+以上命令按用途单独选用。后台维护只需恢复托盘时，启动已安装的计划任务后用 `-Mode Status` 核对。AI 后台桌面与本人桌面分属不同会话，在后台桌面看到 `running=false` 不能说明本人桌面的听写已退出。
 
 运行时接管这两组快捷键，支持本机键盘及远程控制发送的按键；退出或从托盘暂停快捷键后恢复系统行为。键盘监听与界面处理分开，麦克风初始化时仍能接收按键。麦克风和技术词拼写在 `configs/dictation.yaml` 设置；`input_device: null` 表示跟随 Windows 默认麦克风。指定设备未连接时会提示连接，不切换到其他麦克风。接回所选设备后，点小窗上的麦克风重试；要换麦，点旁边的小箭头。输入位置跟随与临时无法输入的处理见 `docs/quality-and-model-maintenance.md` 的 Desktop dictation reliability 一节。管理员窗口可能拒绝普通权限程序输入，需手动复制。
 
