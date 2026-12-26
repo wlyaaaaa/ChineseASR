@@ -181,6 +181,13 @@ cd <repo-root>
 
 长稿逐块核对回执和合并文字。双路校对未通过时，能独立核验的短稿引擎原文，以及逐节与同一主引擎原文、回执和来源一致的留存整篇长稿，仅作为 `artifact.unreviewed=true` 的未审线索供检索，无句时。缺少整稿不会用分块补拼。严格证据状态和任务复用条件不变。
 
+检索 AI 复听正文时，给 `read_transcript_versions` 加 `include_relistens=True`。在通过原校验的本地整稿旁，将 `.md` 后缀换成 `.relisten.json`（例如 `transcript.relisten.json`）。该 UTF-8 文件只含以下字段，原稿保留不动。
+
+- `schema` 固定为 `zh_asr.relisten.v1`。`source_audio_sha256` 和 `base_transcript_sha256` 分别绑定原音与被复听的整份 Markdown 原始字节。
+- `model` 记实际复听模型及档位，`text` 只放复听正文，`text_sha256` 按该字符串的 UTF-8 字节计算。疑点放在字符串数组 `uncertainties`，说明写入字符串 `notes`，两者均不参与搜词。
+
+合格复听稿以 `artifact.mode=ai-relisten` 追加在原稿之后，`artifact.model` 给出实际模型，`artifact.base_transcript` 和 `artifact.relisten` 分别指向底稿与复听文件。它只供找文字，没有可靠句时或说话人，不作证据，不计入整稿覆盖或云转写次数，也不用于自动复用或声纹判断。文件损坏、摘要不符或仅有未审机识线索时跳过复听稿。默认排序、单稿回读和原稿不变。
+
 也会按原音 SHA-256 查询快照所属 `outputs\batch` 下的 `batch-item.json`，校验并返回 `artifact.transcript` 稿件路径、原始质量与覆盖信息（`quality.review` 保留复核状态和 `needs_review`，`quality.audit` 保留严格审计的 `conflict` 等状态）；单条与批量并存时沿用现有优先规则，其他稿件位置见 `lookup_scope.alternatives`，只有稿件而无可回读时间段时仍返回 `gap / timestamps_unavailable`，不会当作没有转写。
 它同时核对 `job.request.audio_sha256`、objective sidecar（目标结果旁路文件）的 `audio.raw_sha256` 与
 `idempotency_basis.source_audio_sha256`，确认处理已完成，并按 sidecar 声明的路径、字节数和 SHA-256 核对实际解析的 raw artifact（原始结果文件）字节。

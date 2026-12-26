@@ -248,8 +248,8 @@ def read_transcript_readback(
 _INVALID_RECORD = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RuntimeError)
 
 
-def read_transcript_versions(jobs_snapshot: Path | str, hashes=None) -> dict[str, list[dict]]:
-    """Read complete retained texts separately, preserving each version's own coverage and timing."""
+def read_transcript_versions(jobs_snapshot: Path | str, hashes=None, *, include_relistens=False) -> dict[str, list[dict]]:
+    """Read complete retained texts; optionally append text-only AI relistens after ranking."""
     snapshot = Path(jobs_snapshot).resolve()
     wanted = None if hashes is None else {_normalize_sha256(h) for h in hashes}
     try:
@@ -271,7 +271,54 @@ def read_transcript_versions(jobs_snapshot: Path | str, hashes=None) -> dict[str
                 versions.setdefault(digest, []).append(version)
         except _INVALID_RECORD:
             continue
-    return {digest: sorted(rows, key=_candidate_sort_key) for digest, rows in versions.items()}
+    for rows in versions.values():
+        rows.sort(key=_candidate_sort_key)
+        if include_relistens:
+            rows.extend(_relisten_texts(rows[:]))
+    return versions
+
+
+def _relisten_texts(rows):
+    seen = set()
+    for row in rows:
+        artifact = row["artifact"]
+        if not artifact.get("transcript") or artifact.get("unreviewed"):
+            continue
+        try:
+            ref = artifact["transcript"]
+            base = Path(ref["path"])
+            path = base.with_suffix(".relisten.json")
+            if path in seen or not path.is_file():
+                continue
+            payload = path.read_bytes()
+            data = json.loads(payload.decode("utf-8"))
+            if set(data) != {"schema", "source_audio_sha256", "base_transcript_sha256", "model",
+                             "text", "text_sha256", "uncertainties", "notes"}:
+                continue
+            text, model = data["text"], data["model"]
+            if (data["schema"] != "zh_asr.relisten.v1"
+                    or data["source_audio_sha256"] != row["source_audio_sha256"]
+                    or not isinstance(text, str) or not text.strip() or text_sha256(text) != data["text_sha256"]
+                    or not isinstance(model, str) or not model.strip()
+                    or not isinstance(data["notes"], str) or not isinstance(data["uncertainties"], list)
+                    or not all(isinstance(item, str) for item in data["uncertainties"])):
+                continue
+            original = base.read_bytes()
+            digest = hashlib.sha256(original).hexdigest()
+            if digest != data["base_transcript_sha256"] or digest != ref.get("sha256", digest):
+                continue
+            seen.add(path)
+            yield dict(source_audio_sha256=row["source_audio_sha256"], job_id=row["job_id"], engine=model,
+                       text=text, segments=[], total_segments=0, timed_segments=0, evidence_status="unavailable",
+                       objective_outcome="indeterminate", coverage={"status": "unknown"},
+                       quality=dict(status="unknown", needs_review=True, lexical_truth_verified=False),
+                       artifact=dict(mode="ai-relisten", model=model, job_id=row["job_id"],
+                                     base_transcript=dict(path=str(base), sha256=digest, size_bytes=len(original)),
+                                     relisten=dict(path=str(path), sha256=hashlib.sha256(payload).hexdigest(),
+                                                   size_bytes=len(payload))),
+                       selection_reason="AI relisten for text search only. No sentence times or speaker attribution.")
+        except _INVALID_RECORD:
+            continue
 
 
 def _local_versions(snapshot, wanted, jobs, *, fallback=False):
