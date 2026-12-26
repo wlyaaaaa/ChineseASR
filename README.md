@@ -118,6 +118,8 @@ strict 模式即使一路模型失败，也会保留可用输出并生成审计�
 
 Windows 的一次性 worker 由固定脚本经 WMI 隐藏启动，脱离提交方计划任务的进程组；不会新建计划任务或常驻调度器。本地 API 消失时先查已完成稿件，再由下一次查询安排原入口恢复，返回 `queued/reason=local_api_recovering`，不会永久等待旧作业编号。旧本地作业超过一小时会取消并标记可重试失败，不挡住其他录音。
 
+本地显卡确实被占用时返回 `waiting_gpu`。协调服务不可用、无法核验申请进程或释放资源失败时，文件任务返回 `failed`，保留具体原因，下次仍可从本地重试。服务的作业记录用 `gpu_broker_reason` 保存协调方返回的原因。
+
 入口按实际原音 SHA-256 复用已有成功稿件；云调用复用现有 `asr-professional-cloud.ps1 -CloudFirst`，由它检查配置免费期和停用/暂停状态。云不适用或失败时保留 `fallback_reason`，本地使用现有 `strict` 路线（默认 `qwen3-asr-1.7b` + `sensevoice`，超长音频自动切入 `long-strict` 分块，并保留质量复核信号；已有文稿按需用 `align` 补时间）；GPU 被同类或 Ollama 活动占用时返回 `waiting_gpu`，不启动本地推理，下次调用再试。`fallback_reason` 在本地成功、恢复和重复读取后仍保留，当前 `reason` 可另说明本地状态；调用方可展示云回退原因，不因此把本地成功记作失败。不会新建计划任务或常驻轮询器。
 
 直接调用云脚本时，同原音并发仍最多等 24 小时；统一 `file-job` 显式传 `-ConcurrentWaitSec 5`，后台只短等同一云请求。需要调整直接脚本的等待时可显式指定此参数。
@@ -437,6 +439,8 @@ sidecar 的正式正交字段是 `execution.status ∈ {completed, failed, unsup
 `/observer/*` 是只读安全投影，供本机统一观察台读取。它只返回任务状态、模式、逻辑模型名、时间、可用的长音频 chunk 计数与终态 RTF；ASR 不产生通用 LLM token 指标，因此 token 状态固定为 `not_applicable`。投影不返回音频/输出路径、PID、命令、stdout/stderr、识别正文、证据完整性状态或 GPU Broker 信息。证据消费者必须读取 `/jobs` 或 `/jobs/{job_id}` 中的 `evidence_status` 与 `evidence_failures`，不能用 observer 投影替代证据验收。
 
 `asr-smart.ps1` 会在需要时启动本地 API，提交 job，并在 `WaitSec` 内等待结果。如果任务仍在运行，它会返回 job id 和下一步查询命令，而不是无限等待。
+
+需要在登录会话里运行服务的 Windows 部署，可由本机维护程序提供 `outputs/api/request-start.ps1`。默认端口的 API 不可用时，会话 0 的调用方只请求该脚本启动服务，等健康检查通过再提交。显卡协调服务不可用时，文件转写入口也会请求恢复。脚本不接收参数，未登录时输出 `no_interactive_session`，文件留在队列等待下一次调用。未配置脚本的部署沿用原启动方式。
 
 API 会在 `outputs\api\jobs.json` 中以原子替换保存任务历史：服务重启不会自动重跑任务，
 重启前仍处于 `queued` 或 `running` 的 job 会保留为可查询的 `service_restarted` 失败终态。

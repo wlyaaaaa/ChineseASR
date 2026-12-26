@@ -333,6 +333,14 @@ def _local_status(state: dict, root: Path) -> dict:
         return {**state, "status": "failed", "error": "local_job_timeout", "retryable": True}
     if status == "blocked":
         state.pop("local_job_id", None)
+        reason = job.get("gpu_broker_reason")
+        if not reason and job.get("stage") == "gpu_broker_conflict":
+            # Existing service versions only kept the broker code in this fixed envelope.
+            message = job.get("message", "")
+            if message.startswith("GPU broker blocked chineseasr: "):
+                reason = message.partition(": ")[2].partition("; active=")[0]
+        if reason and reason not in {"gpu_lease_active", "ollama_request_active", "ollama_session_active", "gpu_conflict"}:
+            return {**state, "status": "failed", "error": reason, "retryable": True}
         return {**state, "status": "waiting_gpu", "error": job.get("message", "gpu_broker_conflict")}
     if status == "succeeded":
         reused = _reuse(state["source_audio_sha256"], root)
@@ -393,12 +401,27 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
         return {**state, "status": "queued", "reason": "personal_access_required"}
     state.update(route="local", reason=state.get("fallback_reason", "cloud_attempt_interrupted"))
     wait_reason = _gpu_wait_reason()
+    if wait_reason == "gpu_broker_unavailable":
+        hook = root / "outputs/api/request-start.ps1"
+        if os.name == "nt" and hook.is_file():
+            try:
+                start = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(hook)],
+                                       cwd=root, capture_output=True, timeout=20, **managed_popen_kwargs())
+                if start.returncode == 0 and start.stdout.strip() == b"no_interactive_session":
+                    return {**state, "status": "queued", "reason": "no_interactive_session", "error": ""}
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return {**state, "status": "failed", "error": wait_reason, "retryable": True}
     if wait_reason:
         return {**state, "status": "waiting_gpu", "error": wait_reason}
     try:
         local = _json_process(["pwsh", "-NoProfile", "-NonInteractive", "-File",
             str(root / "scripts/asr-smart.ps1"), "-Audio", str(audio), "-Mode", "strict",
             "-WaitSec", "0", "-StartupTimeoutSec", "120", "-Json"], root, 150)
+        if local.get("reason") == "no_interactive_session":
+            return {**state, "status": "queued", "reason": "no_interactive_session", "error": ""}
+        if local.get("error") == "local_api_start_failed":
+            return {**state, "status": "failed", "error": local["error"], "retryable": True}
         state.update(local_job_id=local["job_id"], job_id=local["job_id"],
                      status=local["status"], out_dir=local.get("out_dir"), outputs=local.get("outputs", {}),
                      local_started_at=time.time())
@@ -432,6 +455,7 @@ def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> 
                     "completed_chunks": progress.get("completed_chunks", 0)}
         if state["status"] == "succeeded" and _saved_success(state):
             return state
+        state.pop("retryable", None)
         was_successful = state["status"] == "succeeded"
         if state["status"] == "succeeded" or state.get("cloud_completed") or state.get("transcript_completed"):
             # A completed cloud transcript with a readback gap is rechecked,

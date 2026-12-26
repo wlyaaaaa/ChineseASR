@@ -294,6 +294,7 @@ class Job:
     conflicts: list[GpuProcess] = field(default_factory=list)
     gpu_broker_token: str = field(default="", repr=False)
     gpu_broker_loss_error: str = field(default="", repr=False)
+    gpu_broker_reason: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -303,6 +304,7 @@ class Job:
             "command": self.command,
             "status": self.status,
             "stage": self.stage,
+            "gpu_broker_reason": self.gpu_broker_reason,
             "message": self.message,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -595,6 +597,7 @@ class TranscriptionService:
             command=command,
             status=str(record.get("status") or "failed"),
             stage=str(record.get("stage") or "failed"),
+            gpu_broker_reason=str(record.get("gpu_broker_reason") or ""),
             message=str(record.get("message") or ""),
             created_at=optional_float(record.get("created_at")) or time.time(),
             updated_at=optional_float(record.get("updated_at")) or time.time(),
@@ -1073,6 +1076,7 @@ class TranscriptionService:
                     job.status = "blocked"
                     _mark_job_evidence_unavailable(job, str(exc))
                     job.stage = "gpu_broker_conflict"
+                    job.gpu_broker_reason = exc.reason
                     job.message = str(exc)
                     job.finished_at = time.time()
                     job.updated_at = job.finished_at

@@ -92,16 +92,20 @@ function Assert-AsrPortBindable {
 }
 
 function Start-AsrApi {
-  Assert-AsrPortBindable
-
-  $Args = @(
-    '-m', 'zh_asr',
-    'serve',
-    '--host', $HostName,
-    '--port', "$Port",
-    '--state-dir', ('"{0}"' -f $StateDir)
-  )
-  Start-Process -FilePath $Python -ArgumentList $Args -WorkingDirectory $Root -WindowStyle Hidden | Out-Null
+  param([string]$RequestStart)
+  if ($RequestStart) {
+    if ((& $RequestStart) -eq 'no_interactive_session') { return 'no_interactive_session' }
+  } else {
+    Assert-AsrPortBindable
+    $Args = @(
+      '-m', 'zh_asr',
+      'serve',
+      '--host', $HostName,
+      '--port', "$Port",
+      '--state-dir', ('"{0}"' -f $StateDir)
+    )
+    Start-Process -FilePath $Python -ArgumentList $Args -WorkingDirectory $Root -WindowStyle Hidden | Out-Null
+  }
 
   $StartupWait = [Diagnostics.Stopwatch]::StartNew()
   while ($StartupWait.Elapsed.TotalSeconds -lt $StartupTimeoutSec) {
@@ -114,7 +118,24 @@ function Start-AsrApi {
 }
 
 if (-not (Test-AsrApi)) {
-  Start-AsrApi
+  $Hook = Join-Path $StateDir 'request-start.ps1'
+  if ($Port -eq 18666 -and (Get-Process -Id $PID).SessionId -eq 0 -and
+      (Test-Path -LiteralPath $Hook -PathType Leaf)) {
+    try {
+      $StartStatus = Start-AsrApi -RequestStart $Hook
+    } catch {
+      if (-not $Json) { throw }
+      @{status='failed'; error='local_api_start_failed'} | ConvertTo-Json
+      exit 1
+    }
+    if ($StartStatus -eq 'no_interactive_session') {
+      if (-not $Json) { throw 'No interactive session. Retry after sign-in.' }
+      @{status='queued'; reason=$StartStatus} | ConvertTo-Json
+      return
+    }
+  } else {
+    Start-AsrApi
+  }
 }
 
 if ($AllowGpuConflicts) {
