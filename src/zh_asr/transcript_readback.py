@@ -348,6 +348,7 @@ def _local_versions(snapshot, wanted, jobs, *, fallback=False):
                         "api/*/*/objective-result.json", "deferred-*/*/*.objective-result.json"):
             paths.update(root.glob(pattern))
         if not fallback:
+            paths.update(root.glob("batch/*/batch-item.json"))
             paths.update(root.glob("batch/*/*/batch-item.json"))
     for path in sorted(paths):
         try:
