@@ -359,6 +359,10 @@ python -m zh_asr speaker-profile-delete `
 
 `--channel mix` 会明确记录为 `mixed_not_channel_evidence`。`left`/`right` 只在**原始输入确为双声道**时由新入口精确提取；默认 quick/strict/long 的单声道准备产物不能倒推为左右声道证据。即使是小米录音，也只有同时满足已验证 cohort、原始右声道精确提取、源文件 SHA-256 和分段时间都匹配时，才有一个可撤销的“本人候选”声道线索。
 
+用 `align` 补时间后，先用 `transcript-readback` 取得同版、已核对的句级 `segments`（`timestamp_granularity=sentence`）。直接传入对齐结果时，若 `words` 有文字却提取不到句段，结果为 `segments=[]`、`speaker_attribution_gap=true`。空稿本身不能证明没有语音。
+
+填写下例的 `segment_evidence[].index` 时，可先把证据列表设为 `"segment_evidence": []`，对同一份输入运行 `attribute-speakers`。按输出的 `raw_json_pointer`、原句和精确起止毫秒核对，取该句在输出 `segments` 中从 0 开始的位置。空句和纯标签会被跳过，例如第一项是纯标签时，原稿 `sentence_info[1]` 对应 `index=0`。不要照抄原稿路径下标或 `locate-audio` 显示的段号。
+
 把一份或多份上述证据传给投影时，`context.recording_audio.sha256` 必须绑定同一原始音频。CLI 会把转写 JSON、context、每份 voice evidence 的实际文件 SHA-256，以及该原始音频 SHA-256 写进顶层 `input_binding`；库调用没有文件时使用同一 JSON 的 canonical SHA-256：
 
 ```json

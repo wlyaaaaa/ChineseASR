@@ -18,7 +18,7 @@ from .live_snapshot import refresh_after_change
 from .model_lifecycle import write_json_atomic
 from .process_control import managed_popen_kwargs, terminate_process_tree
 from .result_writer import file_sha256
-from .transcript_readback import read_transcript_readback
+from .transcript_readback import _read_batch_record, _selected_local_channel, read_transcript_readback
 
 ACCESS_CHECK = Path(r"C:\ProgramData\PCConfig\AuthorityHost\tools\personal_data_access.py")
 API = "http://127.0.0.1:18666"
@@ -215,6 +215,19 @@ def _reuse(digest: str, root: Path) -> dict:
     return {"status": "unavailable", "gap": result.get("gap", {})}
 
 
+def _cached_channel(state: dict) -> bool:
+    artifact = state.get("artifact", {})
+    cloud = state.get("route") == "cloud"
+    ref = artifact.get("raw_json" if cloud else "objective_result")
+    if not ref:
+        return False
+    path, raw = _read_batch_record(ref, Path.cwd())
+    data = json.loads(raw)
+    if cloud:
+        return data.get("selected_channel") is not None
+    return _selected_local_channel(data, Path(path["path"]).parent)
+
+
 def _saved_success(state: dict) -> bool:
     artifact = state.get("artifact", {})
     refs = [ref for ref in artifact.values() if isinstance(ref, dict) and ref.get("sha256")]
@@ -238,7 +251,7 @@ def _completed_local_bundle(state: dict, root: Path) -> dict:
         record = next(row for row in _read(root / "outputs/api/jobs.json").get("jobs", [])
                       if row.get("job_id") == state.get("local_job_id"))
         request = record["request"]
-        if request.get("audio_sha256") != state["source_audio_sha256"]:
+        if request.get("audio_sha256") != state["source_audio_sha256"] or request.get("channel_index") is not None:
             return {}
         mode = request.get("mode")
         directory = Path(record["out_dir"]).resolve()
@@ -315,7 +328,7 @@ def _local_status(state: dict, root: Path, *, accepted: dict | None = None) -> d
         return {**state, "status": "queued", "route": "local", "cloud_attempted": True,
                 "reason": "local_api_recovering", "error": "local_status_unavailable", "recover_local": True}
     request = job.get("request") or {}
-    if (job.get("job_id") != state["local_job_id"] or
+    if (job.get("job_id") != state["local_job_id"] or request.get("channel_index") is not None or
             request.get("audio_sha256", state["source_audio_sha256"]) != state["source_audio_sha256"]):
         state.pop("local_job_id", None)
         return {**state, "status": "failed", "error": "local_job_binding_invalid", "retryable": True}
@@ -474,6 +487,14 @@ def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> 
     path.parent.mkdir(parents=True, exist_ok=True)
     with _claim(path.with_suffix(".lock"), wait=worker) as claimed:
         state = {**base, **_read(path), "source_audio_sha256": digest}
+        try:
+            channel_only = _cached_channel(state)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            channel_only = None
+        if channel_only:
+            # Discard only the mistaken whole-file association. Do not repeat a cloud upload.
+            state = {**base, "source_audio_sha256": digest, "route": "local", "cloud_attempted": True,
+                     "fallback_reason": state.get("fallback_reason") or "selected_channel_only"}
         if not claimed:
             progress = _read(path.with_suffix(".progress.json"))
             since = progress.get("updated_at") or state.get("worker_started_at") or time.time()
@@ -481,7 +502,7 @@ def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> 
                 return {**state, "status": "failed", "error": "cloud_worker_stalled", "retryable": True}
             return {**state, "progress_at": progress.get("updated_at"),
                     "completed_chunks": progress.get("completed_chunks", 0)}
-        if state["status"] == "succeeded" and _saved_success(state):
+        if state["status"] == "succeeded" and channel_only is False and _saved_success(state):
             return state
         state.pop("retryable", None)
         was_successful = state["status"] == "succeeded"
