@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextvars import ContextVar
+from http.client import IncompleteRead
 import os
 import threading
 import time
@@ -29,9 +30,10 @@ class GpuBrokerLeaseLost(GpuBrokerError):
 
 Transport = Callable[[str, dict], dict]
 _BROKER_TIMEOUT_SECONDS = 10
+_INTERRUPTED = (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, IncompleteRead)
 GPU_BROKER_CHILD_TOKEN_ENV = "ZH_ASR_GPU_BROKER_CHILD_TOKEN"
 GPU_BROKER_OWNERS = frozenset({"chineseasr", "chineseasr-cli"})
-_VERIFIED_WORKER_TOKEN: ContextVar[str] = ContextVar("asr_verified_worker_token", default="")
+_VERIFIED_WORKER_LEASE: ContextVar[dict | None] = ContextVar("asr_verified_worker_lease", default=None)
 
 
 def _default_transport(base_url: str) -> Transport:
@@ -54,6 +56,42 @@ def _default_transport(base_url: str) -> Transport:
             raise GpuBrokerError(f"GPU broker unavailable: {type(exc).__name__}: {exc}") from exc
 
     return send
+
+
+def _renew(
+    send: Transport, payload: dict, expires_at: float | None, owner: str | None,
+    stop: threading.Event | None = None,
+) -> dict:
+    try:
+        result = send("renew", payload)
+    except (GpuBrokerConflict, GpuBrokerLeaseLost):
+        raise
+    except (GpuBrokerError, OSError, IncompleteRead) as exc:
+        cause = exc.__cause__ or exc
+        if isinstance(cause, urllib.error.URLError):
+            cause = cause.reason
+        # Only initial handoff has no prior deadline: the worker cannot
+        # start computing until this same token and PID are confirmed.
+        if (
+            not isinstance(cause, _INTERRUPTED)
+            or (stop is not None and stop.is_set())
+            or (expires_at is not None and time.time() + _BROKER_TIMEOUT_SECONDS >= expires_at)
+        ):
+            raise
+        result = send("renew", payload)
+        if result.get("ok") and expires_at is not None and time.time() >= expires_at:
+            raise GpuBrokerLeaseLost("GPU broker retry exceeded the confirmed lease deadline")
+    if not result.get("ok"):
+        return result
+    if owner is None and result.get("owner") not in GPU_BROKER_OWNERS:
+        raise GpuBrokerError("Inherited GPU broker lease is not owned by ChineseASR.")
+    if (
+        result.get("token") != payload["token"]
+        or (owner is not None and result.get("owner") != owner)
+        or not result.get("expires_at", 0) > time.time()
+    ):
+        raise GpuBrokerError("GPU broker returned an invalid renewal receipt")
+    return result
 
 
 def verify_inherited_gpu_lease(
@@ -79,33 +117,33 @@ def verify_inherited_gpu_lease(
         or "http://127.0.0.1:32100"
     ).rstrip("/")
     send = transport or _default_transport(endpoint)
-    result = send(
-        "renew",
+    previous = _VERIFIED_WORKER_LEASE.get() or {}
+    if previous.get("token") != inherited_token:
+        previous = {}
+    result = _renew(
+        send,
         {
             "token": inherited_token,
             "ttl_seconds": ttl_seconds,
             "owner_pid": os.getpid(),
         },
+        previous.get("expires_at"),
+        previous.get("owner"),
     )
     if not result.get("ok"):
         reason = result.get("reason") or "renew_rejected"
         raise GpuBrokerLeaseLost(
             f"Inherited GPU broker lease is not live: {reason}"
         )
-    owner = str(result.get("owner") or "").strip()
-    if owner not in GPU_BROKER_OWNERS:
-        raise GpuBrokerError(
-            "Inherited GPU broker lease is not owned by ChineseASR."
-        )
-    _VERIFIED_WORKER_TOKEN.set(inherited_token)
-    return owner
+    _VERIFIED_WORKER_LEASE.set(result)
+    return result["owner"]
 
 
 def require_worker_gpu_lease(device: str) -> None:
     """Reuse the verified worker context, rechecking the live broker before loading."""
     if not str(device).lower().startswith(("cuda", "gpu")):
         return
-    token = _VERIFIED_WORKER_TOKEN.get() or os.environ.get(GPU_BROKER_CHILD_TOKEN_ENV, "")
+    token = (_VERIFIED_WORKER_LEASE.get() or {}).get("token") or os.environ.get(GPU_BROKER_CHILD_TOKEN_ENV, "")
     verify_inherited_gpu_lease(token)
 
 
@@ -147,7 +185,7 @@ class GpuBrokerLease:
             raise GpuBrokerError("GPU broker returned no lease token")
         if self.renew_interval_seconds > 0:
             self._renew_thread = threading.Thread(
-                target=self._renew_loop, args=(result.get("expires_at", 0),), daemon=True
+                target=self._renew_loop, args=(result.get("expires_at") or 0,), daemon=True
             )
             self._renew_thread.start()
         return self
@@ -206,35 +244,11 @@ class GpuBrokerLease:
                 # will also observe it when the context exits.
                 pass
 
-    def _renew(self, expires_at: float) -> dict:
-        payload = {"token": self.token, "ttl_seconds": self.ttl_seconds}
-        try:
-            result = self.transport("renew", payload)
-        except (GpuBrokerError, TimeoutError) as exc:
-            cause = exc.__cause__ or exc
-            if isinstance(cause, urllib.error.URLError):
-                cause = cause.reason
-            # A lost reply can follow a successful renewal. Only retry the
-            # same lease, within the local broker's last confirmed deadline.
-            if (
-                not isinstance(cause, TimeoutError)
-                or self._stop.is_set()
-                or time.time() + _BROKER_TIMEOUT_SECONDS >= expires_at
-            ):
-                raise
-            result = self.transport("renew", payload)
-        if result.get("ok") and (
-            result.get("token") != payload["token"]
-            or result.get("owner") != self.owner
-            or not result.get("expires_at", 0) > time.time()
-        ):
-            raise GpuBrokerError("GPU broker returned an invalid renewal receipt")
-        return result
-
     def _renew_loop(self, expires_at: float) -> None:
+        payload = {"token": self.token, "ttl_seconds": self.ttl_seconds}
         while not self._stop.wait(self.renew_interval_seconds):
             try:
-                result = self._renew(expires_at)
+                result = _renew(self.transport, payload, expires_at, self.owner, self._stop)
                 if not result.get("ok"):
                     reason = result.get("reason") or "renew_rejected"
                     active_owner = result.get("owner") or "unknown"
