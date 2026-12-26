@@ -253,6 +253,8 @@ ASR 使用 PCConfig 的 `vendor_key_copy.py` 只读本机副本，自行发送 H
 
 本地转写的 `quality.review.json` 标 `needs_review`、两引擎分歧、`[疑似]`、`provisional` 或作业的 `-Important` 标记会触发自动复核。本地 API 服务只在 `cloud.review.json` 标记 `pending_ai_session`，并把状态放入 `asr-smart.ps1 -Json` 的 `cloud_review` 字段；服务自身不上传。`asr-smart` 若先返回运行中，AI 应按 `next_status_command` 查询终态，再读取 `cloud_review`。处理该录音的 AI 会话读到待补跑状态后，执行侧车给出的 `asr-professional-cloud.ps1 -Audio <原音> -QualityReview`（重要录音改用 `-Important`）`-AutomaticReview -LocalOutDir <结果目录> -EvidenceStatus <本地状态> -Json`。停用或所选模型免费期到期时，本地只记录原因，不安排上传。
 
+指定 `-LocalOutDir` 时，先按原音 SHA-256 和声道核对本地结果。双路稿只读取回执绑定的审计文字，长稿按清单核对各块。无法核对时返回 `local_review_binding_invalid`，不上传。若云结果返回时本地稿已换版或移走，保留云结果，并用 `local_review_error` 说明未比对的原因，不写入其他稿件的复核记录。批量补跑及复用已有云稿时逐份执行相同核对，核对失败的作业在 `missing_source_jobs` 中列明原因。
+
 配置、音频检查或提示写入失败时，本地作业仍为 `succeeded`，原有 `cloud_review` 字段标 `failed` / `cloud_review_not_scheduled`，写明「云复核未安排成功」及异常原因；即使 `cloud.review.json` 未能写入，失败仍随作业历史保存，重启后可查询。本地稿保留，修好原因后可沿下面的批量或单次入口恢复；已恢复的侧车结果优先于历史失败提示。
 
 `python scripts/cloud-review-batch.py --dry-run` 列出现有疑难作业、待补跑状态以及源音失效的作业号；在 `E:\Music` 找到同名且 SHA-256 完全一致的源音时，预览会显示恢复的新路径。也可用 `--recover-root <目录>` 指定搜索位置；找不到的作业须由 AI 确认新源音路径后单独补跑。批量执行由 AI 会话运行 `python scripts/cloud-review-batch.py`；先用 `--dry-run` 查看候选。去掉 `--dry-run` 才上传。云结果保存在被 Git 忽略的 `outputs\cloud-jobs`，本地结果目录另写 `cloud.review.json` 并排保留文本与差异，不静默覆盖正文。云调用失败会

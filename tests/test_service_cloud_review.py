@@ -9,6 +9,7 @@ import unittest
 import wave
 from unittest.mock import patch
 
+from cloud_fixture import write_local_review
 from zh_asr.service import JobRequest, ProcessResult, TranscriptionService
 from zh_asr.cloud_review import load_cloud_config
 
@@ -204,6 +205,7 @@ class ServiceCloudReviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             job = self._run_real_failure(root, "config", prior_status="pending_ai_session")
+            write_local_review(job.out_dir, job.request.audio_sha256, long=True)
             spec = importlib.util.spec_from_file_location(
                 "service_cloud_batch_test", ROOT / "scripts" / "cloud-review-batch.py")
             batch = importlib.util.module_from_spec(spec)

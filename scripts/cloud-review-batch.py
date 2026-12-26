@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -17,7 +16,7 @@ RESULT_SCHEMAS = {"important_evidence": "chineseasr.qwen-audio3-important-result
                   "quality_review": "chineseasr.qwen-audio3-quality-review-result.v1"}
 sys.path.insert(0, str(ROOT / "src"))
 from zh_asr.cloud_review import (CloudReviewError, auto_cloud_status,
-    compare_text, load_cloud_config, local_review_signals, pause_message, cleanup_completed_cloud_work)
+    compare_text, load_cloud_config, bound_local_review, _file_hash, pause_message, cleanup_completed_cloud_work)
 from zh_asr import file_job
 
 
@@ -30,8 +29,26 @@ def _write_sidecar(out_dir: str, payload: dict) -> None:
     temporary.replace(target)
 
 
-def _skip_group(group: dict, reason: str) -> None:
-    for run in group["local_runs"]:
+def _bound_runs(group, missing=None):
+    for run in group["local_runs"][:]:
+        intent = dict(run, local_out_dir=run["out_dir"], channel_index=group["channel_index"],
+                      purpose="important_evidence" if group["important"] else "quality_review")
+        try:
+            reasons, text = bound_local_review(intent, group["audio_sha256"])
+        except CloudReviewError as exc:
+            group["local_runs"].remove(run)
+            if group["local_runs"] and group["job_id"] == run["job_id"]:
+                group["job_id"] = group["local_runs"][0]["job_id"]
+            if missing is not None:
+                missing.append({"job_id": run["job_id"], "out_dir": run["out_dir"],
+                    "audio_sha256": group["audio_sha256"], "reason": exc.code})
+            continue
+        run["local_objective_sha256"] = intent["local_objective_sha256"]
+        yield run, reasons, text
+
+
+def _skip_group(group: dict, reason: str, missing: list) -> None:
+    for run, _, _ in _bound_runs(group, missing):
         _write_sidecar(run["out_dir"], {"status": "skipped",
             "error_code": "auto_cloud_paused", "pause_reason": reason,
             "message": pause_message(reason),
@@ -80,7 +97,7 @@ def _retained_result_index() -> dict[tuple[str, int | None, str], Path]:
     return matches
 
 
-def _link_result(group: dict, result_path: Path, *, reused: bool = False) -> bool:
+def _link_result(group: dict, result_path: Path, *, reused: bool = False, missing=None) -> bool:
     retained = _successful_result(result_path)
     if (retained is None or
         _result_key(str(retained.get("source_audio_sha256") or ""),
@@ -89,9 +106,7 @@ def _link_result(group: dict, result_path: Path, *, reused: bool = False) -> boo
                     "important_evidence" if group["important"] else "quality_review")):
         return False
     cleanup_completed_cloud_work(result_path)
-    for run in group["local_runs"]:
-        reasons, local_text = local_review_signals(Path(run["out_dir"]),
-            evidence_status=run["evidence_status"], important=run["important"])
+    for run, reasons, local_text in _bound_runs(group, missing):
         _write_sidecar(run["out_dir"], {"status": "succeeded",
             "model": retained.get("model"), "review_reasons": reasons,
             "purpose": retained.get("purpose"),
@@ -103,7 +118,7 @@ def _link_result(group: dict, result_path: Path, *, reused: bool = False) -> boo
             "disagreement": compare_text(local_text, retained["text"]) if local_text else [],
             "cloud_upload_performed": True,
             "reused_cloud_result": reused or run["job_id"] != group["job_id"]})
-    return True
+    return bool(group["local_runs"])
 
 
 def _last_json_object(stdout: str) -> dict:
@@ -126,17 +141,11 @@ def _last_json_object(stdout: str) -> dict:
 
 
 def _matching_source(path: Path, expected_hash: str, hashes: dict[Path, str]) -> bool:
-    if not path.is_file():
+    if not path.is_file() or not SHA256.fullmatch(expected_hash):
         return False
-    if not SHA256.fullmatch(expected_hash):
-        return True  # Older job snapshots did not always retain a source digest.
     if path not in hashes:
-        digest = hashlib.sha256()
         try:
-            with path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-            hashes[path] = digest.hexdigest()
+            hashes[path] = _file_hash(path)
         except OSError:
             return False
     return hashes[path].casefold() == expected_hash.casefold()
@@ -180,9 +189,23 @@ def candidates(jobs_file: Path, *, recovery_roots: list[Path] | None = None,
         audio = Path(str(request.get("audio") or ""))
         if not out_dir.is_dir():
             continue
-        audio_hash = str(request.get("audio_sha256") or "")
+        audio_hash = str(request.get("audio_sha256") or "").casefold()
+        if not audio_hash and audio.is_file():  # Legacy snapshots without a digest.
+            try:
+                audio_hash = hashes[audio] = _file_hash(audio)
+            except OSError:
+                pass
         purpose = "important_evidence" if important else "quality_review"
-        key = _result_key(audio_hash or str(audio), request.get("channel_index"), purpose)
+        key = _result_key(audio_hash, request.get("channel_index"), purpose)
+        run = {"job_id": job.get("job_id"), "out_dir": str(out_dir),
+               "evidence_status": str(job.get("evidence_status") or ""), "important": important}
+        group = {**run, "audio_sha256": audio_hash, "channel_index": request.get("channel_index"),
+                 "local_runs": [run]}
+        checked = next(_bound_runs(group, missing_sources), None)
+        if not checked:
+            continue
+        _, reasons, local_text = checked
+        existing = retained.get(key)
         sidecar = out_dir / "cloud.review.json"
         if sidecar.is_file():
             try:
@@ -192,16 +215,17 @@ def candidates(jobs_file: Path, *, recovery_roots: list[Path] | None = None,
                 if (current.get("status") == "succeeded" and cloud and
                     _result_key(str(cloud.get("source_audio_sha256") or ""),
                         cloud.get("selected_channel"), cloud["purpose"]) == key):
-                    continue
+                    if (current.get("source_audio_sha256") == audio_hash
+                            and current.get("selected_channel") == key[1]
+                            and current.get("local_text") == local_text and current.get("cloud_text") == cloud["text"]):
+                        continue
+                    existing = result_path
             except (OSError, ValueError, AttributeError):
                 pass
-        reasons, _ = local_review_signals(out_dir,
-            evidence_status=str(job.get("evidence_status") or ""), important=important)
         if not reasons:
             continue
         recovered = False
         original_audio = str(audio)
-        existing = retained.get(key)
         if not existing and not _matching_source(audio, audio_hash, hashes):
             replacement = _recover_source(audio, audio_hash, roots, hashes)
             if replacement is None:
@@ -213,18 +237,12 @@ def candidates(jobs_file: Path, *, recovery_roots: list[Path] | None = None,
                 continue
             audio = replacement
             recovered = True
-        run = {"job_id": job.get("job_id"), "out_dir": str(out_dir),
-               "evidence_status": str(job.get("evidence_status") or ""),
-               "important": important, "reasons": reasons}
+        run["reasons"] = reasons
         if key in groups:
             groups[key]["local_runs"].append(run)
         else:
-            groups[key] = {"job_id": run["job_id"], "audio": str(audio),
-                "original_audio": original_audio, "source_recovered": recovered,
-                "out_dir": str(out_dir), "evidence_status": run["evidence_status"],
-                "important": important, "audio_sha256": audio_hash,
-                "channel_index": request.get("channel_index"), "reasons": reasons,
-                "local_runs": [run], "existing_result_path": str(existing or "")}
+            groups[key] = {**group, "audio": str(audio), "original_audio": original_audio,
+                "source_recovered": recovered, "reasons": reasons, "existing_result_path": str(existing or "")}
     return list(groups.values())
 
 
@@ -267,10 +285,11 @@ def main(argv: list[str] | None = None) -> int:
     if state["status"] == "paused":
         reused = 0
         for group in selected:
-            if group["existing_result_path"] and _link_result(group, Path(group["existing_result_path"]), reused=True):
+            if group["existing_result_path"] and _link_result(
+                    group, Path(group["existing_result_path"]), reused=True, missing=missing_sources):
                 reused += 1
             else:
-                _skip_group(group, state["reason"])
+                _skip_group(group, state["reason"], missing_sources)
         print(json.dumps({"status": "stopped", "selected": len(selected),
             "attempted": 0, "reused": reused,
             "missing_source_count": len(missing_sources),
@@ -282,16 +301,20 @@ def main(argv: list[str] | None = None) -> int:
     for position, group in enumerate(selected):
         existing = group["existing_result_path"]
         if existing:
-            linked = _link_result(group, Path(existing), reused=True)
+            linked = _link_result(group, Path(existing), reused=True, missing=missing_sources)
             if linked:
                 results.append({"job_id": group["job_id"], "status": "reused",
                     "error_code": "", "cloud_result_path": existing})
                 continue
+        active = next(_bound_runs(group, missing_sources), None)
+        if not active:
+            continue
+        primary = active[0]
         command = ["pwsh", "-NoProfile", "-NonInteractive", "-File",
             str(ROOT / "scripts" / "asr-professional-cloud.ps1"),
             "-Audio", group["audio"], "-Important" if group["important"] else "-QualityReview",
-            "-AutomaticReview", "-LocalOutDir", group["out_dir"],
-            "-EvidenceStatus", group["evidence_status"], "-Json"]
+            "-AutomaticReview", "-LocalOutDir", primary["out_dir"],
+            "-EvidenceStatus", primary["evidence_status"], "-Json"]
         if group["channel_index"] is not None:
             command.extend(["-ChannelIndex", str(group["channel_index"])])
         try:
@@ -304,16 +327,16 @@ def main(argv: list[str] | None = None) -> int:
         result_path = str(receipt.get("result_path") or "")
         success = receipt.get("status") == "succeeded" and bool(result_path)
         if success:
-            success = _link_result(group, Path(result_path))
+            success = _link_result(group, Path(result_path), missing=missing_sources)
         recovered_result = False
         if not success:
             key = _result_key(group["audio_sha256"], group["channel_index"],
                 "important_evidence" if group["important"] else "quality_review")
             retained_path = _retained_result_index().get(key)
-            if retained_path and _link_result(group, retained_path, reused=True):
+            if retained_path and _link_result(group, retained_path, reused=True, missing=missing_sources):
                 success, recovered_result, result_path = True, True, str(retained_path)
         if not success:
-            for run in group["local_runs"]:
+            for run, _, _ in _bound_runs(group, missing_sources):
                 existing_sidecar = Path(run["out_dir"]) / "cloud.review.json"
                 if existing_sidecar.is_file():
                     try:
@@ -338,8 +361,8 @@ def main(argv: list[str] | None = None) -> int:
         if state["status"] == "paused":
             for pending in selected[position + 1:]:
                 if not (pending["existing_result_path"] and _link_result(
-                        pending, Path(pending["existing_result_path"]), reused=True)):
-                    _skip_group(pending, state["reason"])
+                        pending, Path(pending["existing_result_path"]), reused=True, missing=missing_sources)):
+                    _skip_group(pending, state["reason"], missing_sources)
             stopped = True
             break
     status = ("stopped" if stopped else "completed" if all(

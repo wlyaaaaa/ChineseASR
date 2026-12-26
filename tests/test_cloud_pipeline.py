@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -11,7 +12,7 @@ import uuid
 import wave
 import yaml
 
-from cloud_fixture import CUTOFF, write_cloud_config
+from cloud_fixture import CUTOFF, write_cloud_config, write_local_review
 from zh_asr.cloud_review import (auto_cloud_status, finalize_cloud_result,
     prepare_cloud_request, CloudReviewError, _split_prepared_wav,
     load_cloud_config, pause_cloud)
@@ -55,6 +56,9 @@ class CloudPipelineTests(unittest.TestCase):
             "local_out_dir": str(self.local), "hotwords": {},
             "chunk_sec": 180, "overlap_sec": 1}
         payload.update(changes)
+        if payload.get("local_out_dir"):
+            source = hashlib.sha256(Path(payload["audio_path"]).read_bytes()).hexdigest()
+            write_local_review(self.local, source, payload.get("channel_index"))
         path = self.root / (job_id + ".intent.json")
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         return path

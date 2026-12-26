@@ -10,6 +10,8 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
+from cloud_fixture import write_local_review
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "cloud-review-batch.py"
@@ -54,6 +56,7 @@ class CloudBatchTests(unittest.TestCase):
             digest = hashlib.sha256(recovered.read_bytes()).hexdigest()
             out_dir = root / "job-1"
             out_dir.mkdir()
+            write_local_review(out_dir, digest)
             (out_dir / "quality.review.json").write_text(
                 '{"needs_review":true}', encoding="utf-8")
             (out_dir / "cloud.review.json").write_text(json.dumps({
@@ -102,21 +105,23 @@ class CloudBatchTests(unittest.TestCase):
             root = Path(tmp)
             audio = root / "call.wav"
             audio.write_bytes(b"fixture")
+            digest = hashlib.sha256(audio.read_bytes()).hexdigest()
             jobs = []
             for index, (channel, important) in enumerate(((None, False), (None, True), (1, False))):
                 out_dir = root / f"job-{index}"
                 out_dir.mkdir()
+                write_local_review(out_dir, digest, channel)
                 if not important:
                     (out_dir / "quality.review.json").write_text('{"needs_review":true}', encoding="utf-8")
                 jobs.append({"job_id": str(index), "status": "succeeded",
                     "finished_at": index, "evidence_status": "verified",
                     "out_dir": str(out_dir), "request": {"audio": str(audio),
-                    "audio_sha256": "same-audio", "mode": "strict",
+                    "audio_sha256": digest, "mode": "strict",
                     "channel_index": channel, "important": important}})
             # A quality-review result cannot satisfy a later important-evidence job.
             prior = root / "prior-quality.result.json"
             prior.write_text(json.dumps({"status": "succeeded", "purpose": "quality_review",
-                "source_audio_sha256": "same-audio", "selected_channel": None}), encoding="utf-8")
+                "source_audio_sha256": digest, "selected_channel": None}), encoding="utf-8")
             (root / "job-1" / "cloud.review.json").write_text(json.dumps({
                 "status": "succeeded", "cloud_result_path": str(prior)}),
                 encoding="utf-8")
@@ -134,7 +139,7 @@ class CloudBatchTests(unittest.TestCase):
                 "schema": "chineseasr.qwen-audio3-important-result.v1",
                 "status": "succeeded", "credential_result": "Success",
                 "cloud_upload_performed": True,
-                "source_audio_sha256": "same-audio", "selected_channel": None,
+                "source_audio_sha256": digest, "selected_channel": None,
                 "purpose": "important_evidence", "text": "云端候选", "model": "model",
                 "job_id": "cloud-1"}, ensure_ascii=False), encoding="utf-8")
             self.assertTrue(load_batch()._link_result(selected[0], cloud_result))
@@ -150,9 +155,11 @@ class CloudBatchTests(unittest.TestCase):
             for number in (1, 2):
                 out_dir = root / f"job-{number}"
                 out_dir.mkdir()
+                digest = hashlib.sha256(str(number).encode()).hexdigest()
+                write_local_review(out_dir, digest)
                 groups.append({"job_id": str(number), "audio": str(root / "fixture.wav"),
                     "out_dir": str(out_dir), "evidence_status": "verified",
-                    "important": False, "audio_sha256": str(number),
+                    "important": False, "audio_sha256": digest,
                     "channel_index": None, "local_runs": [{"job_id": str(number),
                     "out_dir": str(out_dir), "evidence_status": "verified",
                     "important": False}], "existing_result_path": ""})
@@ -192,6 +199,7 @@ class CloudBatchTests(unittest.TestCase):
             digest = hashlib.sha256(b"original recording").hexdigest()
             local = root / "local"
             local.mkdir()
+            write_local_review(local, digest)
             (local / "quality.review.json").write_text('{"needs_review":true}', encoding="utf-8")
             (local / "cloud.review.json").write_text(json.dumps({
                 "schema": "zh_asr.cloud_review.v1", "status": "failed",
@@ -236,6 +244,7 @@ class CloudBatchTests(unittest.TestCase):
                 digest = hashlib.sha256(audio.read_bytes()).hexdigest()
                 local = root / "local"
                 local.mkdir()
+                write_local_review(local, digest)
                 (local / "quality.review.json").write_text('{"needs_review":true}', encoding="utf-8")
                 (local / "cloud.review.json").write_text(json.dumps({
                     "schema": "zh_asr.cloud_review.v1", "status": "failed",
@@ -278,6 +287,7 @@ class CloudBatchTests(unittest.TestCase):
             local.mkdir()
             (local / "quality.review.json").write_text('{"needs_review":true}', encoding="utf-8")
             digest = hashlib.sha256(b"recording").hexdigest()
+            write_local_review(local, digest)
             group = {"job_id": "local-1", "audio": str(root / "call.wav"),
                 "out_dir": str(local), "evidence_status": "verified", "important": False,
                 "audio_sha256": digest, "channel_index": None, "local_runs": [{

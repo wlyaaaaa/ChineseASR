@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 from typing import Any
@@ -282,7 +283,7 @@ def stopping_error(code: str, credential_result: str = "",
 
 
 def local_review_signals(out_dir: Path, *, evidence_status: str = "",
-                         important: bool = False, dialect: bool = False) -> tuple[list[str], str]:
+                         important: bool = False, dialect: bool = False, audits=None) -> tuple[list[str], str]:
     """Read existing audit evidence; unknown lexical truth is not a clean result."""
     reasons: set[str] = set()
     if important:
@@ -295,15 +296,20 @@ def local_review_signals(out_dir: Path, *, evidence_status: str = "",
     if review and review.get("needs_review") is True:
         reasons.add("quality_needs_review")
     if review:
+        expected = {ref for ref, _ in audits} if audits is not None else None
         for entry in review.get("entries", []):
+            if (expected is not None and isinstance(entry, dict) and entry.get("audit_sha256")
+                    and entry["audit_sha256"] not in expected):
+                raise ValueError("review refers to another audit")
             if isinstance(entry, dict) and entry.get("reasons"):
                 reasons.add("local_review_entry")
     texts: list[str] = []
-    audit_paths = sorted(out_dir.glob("*.strict.audit.json"))
-    if not audit_paths:
-        audit_paths = sorted(out_dir.glob("chunks/*/*.strict.audit.json"))
-    for path in audit_paths:
-        audit = _read_json(path)
+    if audits is None:
+        paths = sorted(out_dir.glob("*.strict.audit.json")) or sorted(out_dir.glob("chunks/*/*.strict.audit.json"))
+        records = map(_read_json, paths)
+    else:
+        records = (audit for _, audit in audits)
+    for audit in records:
         if not audit:
             continue
         final = str(audit.get("final_text") or "")
@@ -385,7 +391,7 @@ def _bounded_intent(path: Path, root: Path, *, require_audio: bool = True) -> di
         if not audio.is_absolute() or (require_audio and not audio.is_file()):
             raise ValueError("audio missing")
         local = intent.get("local_out_dir")
-        if local and (not Path(str(local)).is_absolute() or not Path(str(local)).is_dir()):
+        if local and (not Path(str(local)).is_absolute() or (require_audio and not Path(str(local)).is_dir())):
             raise ValueError("local review missing")
         if intent.get("automatic_review") and not cloud_first and not local:
             raise ValueError("automatic review needs local result")
@@ -430,14 +436,73 @@ def _split_prepared_wav(source: Path, output_dir: Path, *,
     return chunks
 
 
-def _local_sidecar(intent: dict[str, Any], result: dict[str, Any]) -> None:
+def bound_local_review(intent: dict, source_hash: str) -> tuple[list[str], str]:
+    """Only compare audits bound by this local result, including after a delayed response."""
+    from .transcript_readback import _read_batch_record
+
+    root = Path(intent["local_out_dir"])
+    channel = intent.get("channel_index")
+
+    def check_channel(selection):
+        if selection is None:
+            if channel is not None:
+                raise ValueError
+        elif (selection["source_sha256"] != source_hash or type(channel) is not int
+              or type(selection["selected_channel"]) is not int or selection["selected_channel"] != channel):
+            raise ValueError
+
+    try:
+        path, = root.glob("*objective-result.json")
+        data = path.read_bytes()
+        version = hashlib.sha256(data).hexdigest()
+        obj = json.loads(data)
+        request = obj["request"]
+        if (not re.fullmatch(r"[0-9a-f]{64}", source_hash) or obj["audio"]["raw_sha256"] != source_hash
+                or intent.get("local_objective_sha256", version) != version
+                or request.get("channel_index", channel) != channel):
+            raise ValueError
+        audits = []
+
+        def read_audit(record, directory):
+            ref, raw = _read_batch_record(record["strict_receipt"], directory)
+            audit_ref = json.loads(raw)["artifacts"]["audit_json"]
+            audit, raw = _read_batch_record(audit_ref, Path(ref["path"]).parent)
+            audits.append((audit["sha256"], json.loads(raw)))
+            return Path(ref["path"]), Path(audit["path"])
+
+        if request["mode"] == "long-strict":
+            manifest = json.loads((root / "manifest.json").read_bytes())
+            if (manifest["audio_sha256"] != source_hash or not manifest["run_fingerprint"]
+                    or manifest["run_fingerprint"] != request["run_fingerprint"]):
+                raise ValueError
+            check_channel(manifest.get("channel_selection"))
+            for part, child in zip(manifest["chunks"], obj["children"], strict=True):
+                outputs = part["outputs"]
+                paths = Path(outputs["receipt"]).resolve(), Path(outputs["audit_json"]).resolve()
+                if (part["chunk_id"] != child["chunk_id"] or
+                        read_audit(child, paths[0].parent) != paths):
+                    raise ValueError
+            if not audits:
+                raise ValueError
+        elif request["mode"] == "strict":
+            read_audit(obj, root)
+            first, second = audits[0][1]["engine_evidence"]
+            for engine in (first, second):
+                check_channel(engine.get("provenance", {}).get("channel_selection"))
+        elif request["mode"] != "quick" or channel is not None:
+            raise ValueError
+        intent["local_objective_sha256"] = version
+        return local_review_signals(root, evidence_status=str(intent.get("evidence_status") or ""),
+            important=intent["purpose"] == "important_evidence", dialect=bool(intent.get("keep_dialect")),
+            audits=audits)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        raise CloudReviewError("local_review_binding_invalid") from exc
+
+
+def _local_sidecar(intent: dict[str, Any], result: dict[str, Any], local_text: str) -> None:
     local = intent.get("local_out_dir")
     if not local:
         return
-    _, local_text = local_review_signals(Path(local),
-        evidence_status=str(intent.get("evidence_status") or ""),
-        important=intent["purpose"] == "important_evidence",
-        dialect=bool(intent.get("keep_dialect")))
     cloud_text = str(result.get("text") or "")
     payload = {"schema": "zh_asr.cloud_review.v1", "status": result["status"],
         "model": result.get("model"), "purpose": result.get("purpose"),
@@ -469,10 +534,9 @@ def prepare_cloud_request(intent_path: Path, root: Path, config_path: Path, *,
     automatic = intent.get("automatic_review") is True
     cloud_first = intent.get("cloud_first") is True
     local = intent.get("local_out_dir")
-    reasons, _ = local_review_signals(Path(local),
-        evidence_status=str(intent.get("evidence_status") or ""),
-        important=intent["purpose"] == "important_evidence",
-        dialect=bool(intent.get("keep_dialect"))) if local else (
+    source = Path(intent["audio_path"])
+    source_hash = _file_hash(source) if local else None
+    reasons, local_text = bound_local_review(intent, source_hash) if local else (
             (["important_recording"] if intent["purpose"] == "important_evidence" else []), "")
     if automatic and not cloud_first and not reasons:
         return {"status": "blocked", "error_code": "not_a_difficult_recording"}
@@ -481,19 +545,23 @@ def prepare_cloud_request(intent_path: Path, root: Path, config_path: Path, *,
         response = {"status": "skipped", "error_code": "auto_cloud_paused",
                     "pause_reason": state["reason"], "message": state.get("message") or pause_message(state["reason"]),
                     "cloud_upload_performed": False}
-        _local_sidecar(intent, response)
+        if local:
+            response["source_audio_sha256"] = source_hash
+            _local_sidecar(intent, response, local_text)
         return response
-    source = Path(intent["audio_path"])
-    source_hash = _file_hash(source)
+    source_hash = source_hash or _file_hash(source)
     work = root / (intent["job_id"] + ".work")
     fresh_work = not work.exists()
     work.mkdir(parents=True, exist_ok=True)
-    selected = source
+    selected, selection = source, None
     if intent.get("channel_index") is not None:
-        selected, _ = extract_channel(source, int(intent["channel_index"]),
+        selected, selection = extract_channel(source, int(intent["channel_index"]),
                                       work / "selected-channel")
     prepared = prepare_pcm16_mono(selected, work / "prepared", materialize_owner=True,
                                   in_process_wav=True)
+    if local and (prepared.source_sha256 != (selection["derivative_sha256"] if selection else source_hash)
+                  or (selection and selection["source_sha256"] != source_hash)):
+        raise CloudReviewError("local_review_binding_invalid")
     duration_sec = prepared.duration_sec
     profile = str(intent.get("model_profile") or select_model(config,
         duration_sec=duration_sec, hotwords=intent.get("hotwords") or {},
@@ -518,7 +586,9 @@ def prepare_cloud_request(intent_path: Path, root: Path, config_path: Path, *,
                     "message": pause_message("free_period_expired"),
                     "model": model["id"], "source_audio_sha256": source_hash,
                     "cloud_upload_performed": False}
-        _local_sidecar(intent, response)
+        if local:
+            _, local_text = bound_local_review(intent, source_hash)
+            _local_sidecar(intent, response, local_text)
         return response
     billing_warning = ("免费期已到期，本次显式上传可能计费" if expired else "")
     try:
@@ -907,16 +977,20 @@ def finalize_cloud_result(intent_path: Path, root: Path, *,
         elif error_code == "request_send_deadline_passed":
             final["pause_reason"] = "free_period_expired"
             final["message"] = pause_message("free_period_expired")
+    local_text = ""
+    if intent.get("local_out_dir"):
+        try:
+            _, local_text = bound_local_review(intent, final["source_audio_sha256"])
+        except CloudReviewError as exc:
+            final["local_review_error"] = exc.code
     if final.get("status") == "succeeded":
-        _, local_text = local_review_signals(Path(intent["local_out_dir"]),
-            evidence_status=str(intent.get("evidence_status") or ""),
-            important=intent["purpose"] == "important_evidence") if intent.get("local_out_dir") else ([], "")
         final["local_text"] = local_text
         final["disagreement"] = compare_text(local_text, final["text"]) if local_text else []
     _write_state(result_path, final)
     if final["status"] == "succeeded":
         (root / (job_id + ".transcript.txt")).write_text(final["text"] + "\n", encoding="utf-8")
-    _local_sidecar(intent, final)
+    if not final.get("local_review_error"):
+        _local_sidecar(intent, final, local_text)
     if final["status"] == "succeeded":
         cleanup_completed_cloud_work(result_path)
         from .live_snapshot import refresh_after_change
