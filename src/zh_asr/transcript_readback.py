@@ -943,6 +943,13 @@ def _inspect_cloud_result_candidate(
         text = "\n".join(filter(None, merged))
         if "purpose" not in result and result["text"] != text:
             return None, True, "cloud_result_transcript_mismatch"
+        if result["text"] == text and not coverage["start_ms"] and not coverage["gap_ms"]:
+            # Bind to the retained deduplicated text, never the repeated chunk boundaries.
+            for original in dict.fromkeys((text, "".join(merged))):
+                aligned = _aligned_sentences(result_path.with_suffix(".alignment.json"), requested_hash,
+                                             [{"text": original}], artifact)
+                if aligned:
+                    break
     else:
         aligned = _aligned_sentences(result_path.with_suffix(".alignment.json"), requested_hash, segments, artifact)
     return (

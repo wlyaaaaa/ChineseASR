@@ -126,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         "--jobs-snapshot",
         type=Path,
         default=Path("outputs") / "api" / "jobs.json",
-        help="Owner-managed jobs snapshot; only its referenced result artifacts are read.",
+        help="Jobs snapshot identifying the output tree to read, including retained cloud results.",
     )
 
     batch = subparsers.add_parser("batch", help="Transcribe every supported audio file in a folder.")
@@ -434,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
             payload = read_transcript_readback(
                 args.audio_sha256,
                 jobs_snapshot=args.jobs_snapshot,
+                cloud_results_root=args.jobs_snapshot.expanduser().resolve().parent.parent / "cloud-jobs",
             )
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 2 if payload.get("status") == "invalid_request" else 0
