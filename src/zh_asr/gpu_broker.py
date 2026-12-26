@@ -4,6 +4,7 @@ import json
 from contextvars import ContextVar
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Callable
@@ -27,6 +28,7 @@ class GpuBrokerLeaseLost(GpuBrokerError):
 
 
 Transport = Callable[[str, dict], dict]
+_BROKER_TIMEOUT_SECONDS = 10
 GPU_BROKER_CHILD_TOKEN_ENV = "ZH_ASR_GPU_BROKER_CHILD_TOKEN"
 GPU_BROKER_OWNERS = frozenset({"chineseasr", "chineseasr-cli"})
 _VERIFIED_WORKER_TOKEN: ContextVar[str] = ContextVar("asr_verified_worker_token", default="")
@@ -41,7 +43,7 @@ def _default_transport(base_url: str) -> Transport:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=_BROKER_TIMEOUT_SECONDS) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
@@ -144,7 +146,9 @@ class GpuBrokerLease:
         if not self.token:
             raise GpuBrokerError("GPU broker returned no lease token")
         if self.renew_interval_seconds > 0:
-            self._renew_thread = threading.Thread(target=self._renew_loop, daemon=True)
+            self._renew_thread = threading.Thread(
+                target=self._renew_loop, args=(result.get("expires_at", 0),), daemon=True
+            )
             self._renew_thread.start()
         return self
 
@@ -202,12 +206,35 @@ class GpuBrokerLease:
                 # will also observe it when the context exits.
                 pass
 
-    def _renew_loop(self) -> None:
+    def _renew(self, expires_at: float) -> dict:
+        payload = {"token": self.token, "ttl_seconds": self.ttl_seconds}
+        try:
+            result = self.transport("renew", payload)
+        except (GpuBrokerError, TimeoutError) as exc:
+            cause = exc.__cause__ or exc
+            if isinstance(cause, urllib.error.URLError):
+                cause = cause.reason
+            # A lost reply can follow a successful renewal. Only retry the
+            # same lease, within the local broker's last confirmed deadline.
+            if (
+                not isinstance(cause, TimeoutError)
+                or self._stop.is_set()
+                or time.time() + _BROKER_TIMEOUT_SECONDS >= expires_at
+            ):
+                raise
+            result = self.transport("renew", payload)
+        if result.get("ok") and (
+            result.get("token") != payload["token"]
+            or result.get("owner") != self.owner
+            or not result.get("expires_at", 0) > time.time()
+        ):
+            raise GpuBrokerError("GPU broker returned an invalid renewal receipt")
+        return result
+
+    def _renew_loop(self, expires_at: float) -> None:
         while not self._stop.wait(self.renew_interval_seconds):
             try:
-                result = self.transport(
-                    "renew", {"token": self.token, "ttl_seconds": self.ttl_seconds}
-                )
+                result = self._renew(expires_at)
                 if not result.get("ok"):
                     reason = result.get("reason") or "renew_rejected"
                     active_owner = result.get("owner") or "unknown"
@@ -218,6 +245,7 @@ class GpuBrokerLease:
                         )
                     )
                     return
+                expires_at = result.get("expires_at", 0)
             except Exception as exc:
                 self._mark_lost(
                     GpuBrokerLeaseLost(
