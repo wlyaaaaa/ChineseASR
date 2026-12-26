@@ -10,6 +10,7 @@ import statistics
 import subprocess
 import sys
 
+from .audio_outcome import long_transcript_available, validate_objective_result
 from .model_lifecycle import write_json_atomic
 from .retained_results import read_latest_complete_results
 STATE_TEXT = dict(execution="执行", coverage="覆盖", quality="质量", completed="完成", unsupported="不支持", failed="失败", corrupt="损坏", complete="完整", partial="部分", unknown="未知", sufficient="有把握", low_confidence="把握较低")
@@ -164,16 +165,47 @@ def model_card(config_root, sizes):
     return dict(local=local, cloud=[dict(name=name, purpose="、".join(labels)) for name, labels in cloud.items()])
 
 
+def _long_complete(directory, data, chunks):
+    if validate_objective_result(data) or not long_transcript_available(data):
+        return False
+    manifest = _json(directory / "manifest.json")
+    plan = manifest.get("chunks", [])
+    if (manifest.get("audio_sha256") != data["audio"]["raw_sha256"]
+            or manifest.get("channel_selection") is not None
+            or manifest.get("evidence_status") != "verified"
+            or manifest.get("objective_outcome") != data["objective_outcome"]
+            or manifest.get("objective_result_reference") != "objective-result.json"
+            or not manifest.get("run_fingerprint")
+            or manifest["run_fingerprint"] != data["request"].get("run_fingerprint")
+            or len(plan) != len(data["children"])):
+        return False
+    for item, child in zip(plan, data["children"]):
+        key = child["chunk_id"]
+        coverage = child["audio"]["coverage"]
+        if (item.get("chunk_id") != key or item.get("status") != "succeeded"
+                or item.get("evidence_status") != "verified"
+                or item.get("start_ms") != coverage["start_ms"] or item.get("end_ms") != coverage["end_ms"]
+                or chunks.get(directory / "chunks" / key) != _chunk_binding(child)):
+            return False
+    return True
+
+
+def _chunk_binding(data):
+    return tuple(data.get(key) for key in ("idempotency_key", "objective_outcome", "transcript_available",
+                                           "raw_artifacts", "strict_receipt"))
+
+
 def collect(data_root, code_root):
     out = data_root / "outputs"
     if not out.is_dir():
         raise FileNotFoundError("retained output directory is unavailable")
     local, cloud = [], []
+    chunks = {}
     states = {key: Counter(dict.fromkeys(values, 0)) for key, values in (
         ("execution", ("completed", "unsupported", "failed")), ("coverage", ("complete", "partial", "unknown")),
         ("quality", ("sufficient", "low_confidence", "unknown")))}
 
-    def normalize(path, data):
+    def normalize(path, data, *, is_chunk=False):
         is_cloud = path.name.endswith(".result.json")
         if is_cloud:
             intent = _json(path.with_name(path.name.replace(".result.json", ".intent.json")))
@@ -194,22 +226,39 @@ def collect(data_root, code_root):
             stem = path.name.removesuffix(".objective-result.json")
             candidates = ([path.parent / "transcript.md"] if path.name == "objective-result.json" else
                           [path.with_name(stem + ".strict.md"), path.with_name(stem + ".md")])
-            transcript = next((p for p in candidates if p.is_file()), None)
+            transcript = next((p for p in candidates if p.is_file() and p.stat().st_size), None)
             refs = data.get("raw_artifacts", [])
-            complete = (data.get("execution", {}).get("status") == "completed"
-                        and data.get("coverage", {}).get("status") == "complete"
-                        and data.get("transcript_available") is True and bool(refs)
-                        and all((path.parent / ref["path"]).is_file() for ref in refs))
+            source_id = data.get("audio", {}).get("raw_sha256")
+            retained = (bool(source_id) and transcript is not None
+                        and data.get("execution", {}).get("status") == "completed"
+                        and data.get("coverage", {}).get("status") == "complete")
+            if path.name == "objective-result.json":
+                complete = retained and _long_complete(path.parent, data, chunks)
+            else:
+                retained = retained and bool(refs) and all((path.parent / ref["path"]).is_file() for ref in refs)
+                complete = retained and data.get("transcript_available") is True
+            if is_chunk and retained and data.get("strict_receipt"):
+                if not validate_objective_result(data) and all(
+                        (path.parent / ref["path"]).is_file()
+                        and (path.parent / ref["path"]).stat().st_size == ref["size_bytes"]
+                        for ref in [*refs, data["strict_receipt"]]):
+                    chunks[path.parent] = _chunk_binding(data)
             duration = data.get("coverage", {}).get("end_ms") or data.get("analysis", {}).get("duration_ms")
-            row = dict(source_id=data.get("audio", {}).get("raw_sha256"),
+            row = dict(source_id=None if is_chunk else source_id,
                        at=datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
                        complete=complete, duration_seconds=duration / 1000 if duration else None, route="local")
             local.append(row)
         row.update(source_name=Path(source).name if source else "未记名", transcript=transcript)
         return row
 
-    paths = [p for p in out.rglob("*objective-result.json")
-             if not p.relative_to(out).parts[0].startswith(SAMPLE_DIRS)]
+    paths = []
+    for path in out.rglob("*objective-result.json"):
+        if path.relative_to(out).parts[0].startswith(SAMPLE_DIRS):
+            continue
+        if path.parent.parent.name == "chunks":
+            normalize(path, _json(path), is_chunk=True)
+        else:
+            paths.append(path)
     latest = read_latest_complete_results(paths + list((out / "cloud-jobs").glob("*.result.json")), normalize)
     local_ids = {r["source_id"] for r in local if r["source_id"]}
     complete = [r for r in local if r["complete"] and r["source_id"]]
@@ -218,7 +267,7 @@ def collect(data_root, code_root):
                  for identity in cc}
     metrics = dict(complete_audio=len(lc | cc), local_complete=len(lc), cloud_complete=len(cc),
                    overlap=len(lc & cc), local_audio=len(local_ids), local_receipts=len(local),
-                   local_complete_receipts=len(complete), cloud_results=sum(r["complete"] for r in cloud),
+                   local_complete_receipts=sum(r["complete"] for r in local), cloud_results=sum(r["complete"] for r in cloud),
                    cloud_hours=round(sum(durations.values()) / 3600, 4),
                    cloud_latest=max((r["at"] for r in cloud if r["complete"] and r["at"]), default=None),
                    cloud_undated=sum(r["complete"] and not r["at"] for r in cloud),
