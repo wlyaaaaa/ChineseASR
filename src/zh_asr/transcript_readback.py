@@ -569,7 +569,7 @@ def _selected_local_channel(objective, directory, manifest=None):
 
 def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: Path, *, search=False) -> dict | None:
     """Retain validated long-form text without inventing sentence timestamps."""
-    from .service import _long_manifest_evidence
+    from .service import _long_manifest_evidence, _quality_review_projection
     try:
         outputs = job["outputs"]
         manifest_path = _resolve_path(outputs["manifest"])
@@ -593,9 +593,12 @@ def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: P
         for key, path in (("transcript", transcript), ("manifest", manifest_path), ("objective_result", objective_path)):
             data = path.read_bytes()
             refs[key] = dict(path=str(path), sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+        review = manifest_path.with_name("quality.review.json")
+        summary = _quality_review_projection({"quality_review": str(review)} if review.is_file() else {})
         return dict(job_id=str(job.get("job_id") or ""), engine=manifest.get("resolved_primary_engine", "unknown"),
             segments=[], total_segments=0, timed_segments=0, evidence_status=evidence,
-            objective_outcome=objective["objective_outcome"], quality={**objective["quality"], "evidence_failures": failures},
+            objective_outcome=objective["objective_outcome"],
+            quality={**objective["quality"], "evidence_failures": failures, "review": summary},
             coverage=objective["coverage"], artifact={"job_id": job.get("job_id"), "mode": "long-strict", **refs},
             selection_reason="Selected a hash-bound long transcript with validated child bundles; sentence timing is unavailable.")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):

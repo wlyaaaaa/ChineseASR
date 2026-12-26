@@ -181,6 +181,8 @@ cd <repo-root>
 
 长稿逐块核对回执和合并文字。双路校对未通过时，能独立核验的短稿引擎原文，以及逐节与同一主引擎原文、回执和来源一致的留存整篇长稿，仅作为 `artifact.unreviewed=true` 的未审线索供检索，无句时。缺少整稿不会用分块补拼。严格证据状态和任务复用条件不变。
 
+长稿的 `quality.status=sufficient` 表示分块汇总得到可用结果，`evidence_status=verified` 表示原始材料通过完整性校验。两者都不能证明逐字准确。另看同目录 `quality.review.json` 返回的 `quality.review.needs_review`，`true` 表示仍需复核，`null` 表示复核状态未知。
+
 检索 AI 复听正文时，给 `read_transcript_versions` 加 `include_relistens=True`。在通过原校验的本地整稿旁，将 `.md` 后缀换成 `.relisten.json`（例如 `transcript.relisten.json`）。该 UTF-8 文件只含以下字段，原稿保留不动。
 
 - `schema` 固定为 `zh_asr.relisten.v1`。`source_audio_sha256` 和 `base_transcript_sha256` 分别绑定原音与被复听的整份 Markdown 原始字节。
