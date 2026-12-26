@@ -734,6 +734,39 @@ def validate_objective_result(
     return failures
 
 
+def _child_identity(child: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: child.get(key) for key in ("chunk_id", "objective_outcome", "idempotency_key")}
+
+
+def long_transcript_available(payload: Mapping[str, Any]) -> bool:
+    """Infer whole-source text from chunk receipts, including old roots built with empty text."""
+    if (payload.get("objective_outcome") != "speech_transcribed"
+            or payload.get("execution", {}).get("status") != "completed"
+            or payload.get("coverage", {}).get("status") != "complete"
+            or payload.get("request", {}).get("channel_index") is not None):
+        return False
+    children = payload.get("children")
+    if not isinstance(children, list) or not all(isinstance(c, Mapping) for c in children):
+        return False
+    if [_child_identity(c) for c in children] != payload.get("idempotency_basis", {}).get("children"):
+        return False
+    has_text = False
+    for child in children:
+        # Silence evidence is bound to chunk-local time, before projection onto the source.
+        local = child
+        if "chunk_local_coverage" in child:
+            local = {**child, "audio": {**child["audio"], "coverage": child["chunk_local_coverage"]}}
+        if (validate_objective_result(local) or _child_execution_status(child) != "completed"
+                or len(child["raw_artifacts"]) != 2 or not child.get("strict_receipt")):
+            return False
+        if child["objective_outcome"] == "speech_transcribed" and child.get("transcript_available") is True:
+            has_text = True
+        elif child["objective_outcome"] != "no_speech_detected":
+            return False
+    duration = payload.get("analysis", {}).get("duration_ms") or payload.get("request", {}).get("duration_ms")
+    return has_text and _coverage_is_complete(_aggregate_coverage(children), duration_ms=duration)
+
+
 def aggregate_objective_result(
     *,
     audio_path: Path | str,
@@ -832,16 +865,10 @@ def aggregate_objective_result(
     payload["children"] = child_list
     payload["idempotency_basis"] = {
         **dict(payload.get("idempotency_basis") or {}),
-        "children": [
-            {
-                "chunk_id": child.get("chunk_id"),
-                "objective_outcome": child.get("objective_outcome"),
-                "idempotency_key": child.get("idempotency_key"),
-            }
-            for child in child_list
-        ],
+        "children": [_child_identity(child) for child in child_list],
     }
     payload["idempotency_key"] = canonical_json_sha256(payload["idempotency_basis"])
+    payload["transcript_available"] = long_transcript_available(payload)
     if aggregate_status == "no_speech_detected":
         negative = {
             "schema": NEGATIVE_EVIDENCE_SCHEMA,

@@ -424,7 +424,10 @@ def run_long_transcription(
 
     objective_children = []
     for state in states:
-        child = load_objective_result(state.outputs.get("objective_result"))
+        # A failed retry may still have the previous run's paths in its chunk state.
+        child = None
+        if state.status == "succeeded" and state.evidence_status in {"verified", "provisional"}:
+            child = load_objective_result(state.outputs.get("objective_result"))
         if not isinstance(child, dict):
             child = {
                 "schema": "media.objective-result.v1",
@@ -458,8 +461,9 @@ def run_long_transcription(
         children=objective_children,
         request={
             "cut_policy": cut_policy,
-        "vad": vad,
-        "requested_chunk_sec": chunk_sec,
+            "vad": vad,
+            "requested_chunk_sec": chunk_sec,
+            **({"channel_index": channel_index} if channel_index is not None else {}),
             "effective_chunk_sec": effective_chunk_sec,
             "overlap_sec": overlap_sec,
             "duration_ms": round(prepared_audio.duration_sec * 1000),
