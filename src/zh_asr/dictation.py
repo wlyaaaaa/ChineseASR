@@ -710,15 +710,22 @@ class DictationController:
                 LOG.exception("GPU release failed")
             LOG.info("dictation worker stopped; dispose_seconds=%.3f", time.perf_counter() - started)
 
-    def _recognize(self, recording: Recording) -> None:
-        insertion_result = InsertionResult.INSERTED
+    def _activate(self, recording: Recording, *, reload=False) -> bool:
+        if reload and not recording.cancelled.is_set() and not self.quit_event.is_set():
+            self.engine.load()
         while not recording.cancelled.is_set() and not self.quit_event.is_set():
             try:
                 self.engine.activate()
+                if recording.cancelled.is_set() or self.quit_event.is_set():
+                    return False
                 if not recording.stopped.is_set():
                     self.host.show("正在聆听", "点击麦克风或快捷键暂停", recording=True)
-                break
+                return True
             except GpuBrokerConflict as error:
+                if reload and error.reason not in {
+                    "gpu_lease_active", "gpu_conflict", "ollama_session_active", "ollama_request_active"
+                }:
+                    raise
                 if error.reason in {"ollama_session_active", "ollama_request_active"}:
                     owner = "本地大语言模型"
                 else:
@@ -728,6 +735,11 @@ class DictationController:
                 self.host.show("等待 GPU", f"正在等待{owner}释放资源；录音保留在内存，Esc 可取消",
                                recording=not recording.stopped.is_set())
                 recording.cancelled.wait(0.3)
+        return False
+
+    def _recognize(self, recording: Recording) -> None:
+        insertion_result = InsertionResult.INSERTED
+        self._activate(recording)
         while not recording.cancelled.is_set() and not self.quit_event.is_set():
             try:
                 audio = recording.chunks.get(timeout=0.1)
@@ -740,7 +752,11 @@ class DictationController:
                 recording.input_sample_rate,
                 int(recording.settings.sample_rate if recording.settings else self.settings.sample_rate),
             )
-            text = self.engine.transcribe(audio)
+            if isinstance(self.engine, ProcessDictationEngine):
+                # A replacement process must acquire its own lease before the single retry.
+                text = self.engine.transcribe(audio, prepare_retry=lambda: self._activate(recording, reload=True))
+            else:
+                text = self.engine.transcribe(audio)
             if recording.cancelled.is_set() or self.quit_event.is_set():
                 break
             if not text:

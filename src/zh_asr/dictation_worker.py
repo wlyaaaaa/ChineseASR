@@ -235,7 +235,7 @@ class ProcessDictationEngine:
         self._ensure_loaded()
         return self._call("warmup", timeout=self.warmup_timeout)
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, *, prepare_retry=None):
         self._ensure_loaded()
         for attempt in range(2):
             try:
@@ -244,7 +244,10 @@ class ProcessDictationEngine:
                 if attempt or self.cancel_event.is_set():
                     raise
                 LOG.warning("model unresponsive; retrying the in-memory phrase once")
-                self.load()
+                if prepare_retry is None:
+                    self.load()
+                elif not prepare_retry():
+                    return ""
 
     def park(self):
         if self._process is not None and self._process.is_alive() and self._loaded:
