@@ -391,8 +391,13 @@ def _local_text(path, obj, digest, job, fallback):
     if mode not in ("quick", "strict") or obj["transcript_available"] is not True:
         return
     raw = next((r for r in obj["raw_artifacts"] if r["role"] == "lexical_primary"), None)
-    row, _ = _inspect_candidate(job=job, request_hash=digest, output_key="raw_json",
-        raw_value=str(path.parent / raw["path"]), objective_path=path, allow_untimed=not fallback)
+    source = dict(job=job, request_hash=digest, output_key="raw_json",
+                  raw_value=str(path.parent / raw["path"]), objective_path=path)
+    row, reason = _inspect_candidate(**source, allow_untimed=not fallback)
+    # A shifted raw timeline is never usable. Only an independent alignment can replace it.
+    shifted = reason == "sentence_timestamps_misaligned"
+    if shifted and mode == "strict" and (path.parent / "quality/single.alignment.json").is_file():
+        row, _ = _inspect_candidate(**source, allow_untimed=True)
     if not row:
         return
     final = path.with_name(path.name.removesuffix(".objective-result.json") + ".md")
@@ -422,6 +427,9 @@ def _local_text(path, obj, digest, job, fallback):
         row["text"] = _body(final)
         row["artifact"]["receipt"] = receipt
         _strict_timing(path.parent, row, obj)
+        if shifted and (status != "verified" or "alignment" not in row["artifact"]
+                        or row["quality"].get("review", {}).get("status") != "completed"):
+            return
     else:
         from .audit import _markdown_field
         header, _, body = final.read_text(encoding="utf-8").partition("\n## Transcript\n")
@@ -533,7 +541,9 @@ def _long_timing(root, row, manifest, obj, texts):
 
 def _strict_timing(root, row, obj):
     text = strip_audit_markers(row["text"]).strip()
-    if "".join(s["text"] for s in row["segments"]) != text:
+    # extract_text joins the original segments with newlines.
+    lines = [s["text"] for s in row["segments"]]
+    if "".join(lines) != text and (len(lines) != row["total_segments"] or "\n".join(lines) != text):
         row.update(segments=[], total_segments=0, timed_segments=0)
     try:
         review = json.loads((root / "quality.review.json").read_bytes())
