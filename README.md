@@ -48,9 +48,9 @@
 
 - **中文准确性优先**：strict 模式默认以 `Qwen3-ASR-1.7B` 为主引擎，`SenseVoiceSmall` 为对照锚点。
 - **低幻觉和可复核**：双模型分歧、静音出字、模板废话、异常重复、繁体残留、超长无标点等都会进入 audit / metrics / review。
-- **适合 AI Agent 调用**：`scripts\asr-smart.ps1` 通过本地 API 提交任务，快速返回 job 状态，避免长时间卡住命令行或上层 Agent。
+- **适合 AI 调用**：`file-job` 提交普通录音后立即返回作业状态，再用同一命令查询进度或接续。
 
-AI 文件转写通过 [唯一云入口](#重要录音与存疑质量复核云入口) 的 `-CloudFirst` 执行 [项目规则](AGENTS.md) 所定顺序；它直接检查配置免费期和已有停用状态，不需要先启动本地作业。Win+H 桌面听写继续使用独立的本地单模型。
+AI 选中的普通录音和后台提交的录音都走[统一文件入口](#一分钟使用)，按[项目规则](AGENTS.md)优先尝试云转写，云不可用或失败时自动转到本地。Win+H 桌面听写继续使用独立的本地单模型。
 
 ### 所选 WAV 的热识别会话
 
@@ -108,7 +108,7 @@ strict 模式即使一路模型失败，也会保留可用输出并生成审计�
 
 ## 一分钟使用
 
-只交原音路径、由项目决定云优先与本地兜底时，使用统一文件入口：
+在仓库根目录打开 PowerShell，普通录音只需传入原音绝对路径。
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m zh_asr file-job --audio 'E:\selected.wav'
@@ -126,7 +126,7 @@ Windows 的一次性 worker 由固定脚本经 WMI 隐藏启动，脱离提交�
 
 云产物仍在 `outputs/cloud-jobs`，本地产物仍由现有 API 作业管理；单文件进度在 `outputs/api/file-jobs/<原音SHA256>.json`。`transcript-readback` 也会按 SHA 直接读取这一份已完成产物引用并复用原解析与哈希校验，API 裁剪到最近 200 个终态后仍可回读。成功须通过现有 `transcript-readback` 校验；只有全文、缺句级时间时仍成功并返回 `timestamps=unavailable`，云分块范围不冒充句级时间，不为补时间再次识别全文。云成功但产物暂时不可回读时保留失败原因，后续只重读产物。云已发送、结果未知或身份被拒绝时不会自动重传、换身份或改凭据绑定；本地失败后的再次调用可重试本地，成功稿件不重复转写。
 
-在仓库根目录打开 PowerShell：
+### 单独做本地转写或交叉核对
 
 ```powershell
 cd <repo-root>
@@ -134,12 +134,12 @@ cd <repo-root>
 .\scripts\asr-smart.ps1 -Audio C:\path\to\audio.wav -Mode strict -WaitSec 15 -Json
 ```
 
-推荐日常入口是 `asr-smart.ps1`，因为它会走本地 API/job 队列，不会把调用方长时间卡死。
+`asr-smart.ps1` 直接提交本地作业，适合单独做本地核对。普通录音用上面的 `file-job`，由它决定何时启动本地作业。
 
-常用模式：
+### 本地模式、专业复核与批量转写
 
 ```powershell
-# 严格双模型，推荐默认
+# 本地严格双模型
 .\scripts\asr-smart.ps1 -Audio C:\path\to\audio.wav -Mode strict -WaitSec 15 -Json
 
 # 长音频，自适应引擎上限切片 + 断点续跑
@@ -201,10 +201,9 @@ cd <repo-root>
 
 `scripts\asr-professional-cloud.ps1` 是唯一的云上传入口。3.1 Flash 用 HTTPS Base64，按配置每段最多 120 秒；3.1 Flash-Message 用 WebSocket，把本地录音切成最多 30 秒的单声道 PCM 段逐段送入。Message 是实时接口，不能直接提交长文件。录音原件及声道来源不改动；需要说话人分离时选 Flash，返回的说话人编号只在单段内有效。Filetrans 虽能处理长录音，但要求公网可访问 URL，本项目不使用。
 
-AI 处理当前选定的录音时直接使用下面的入口，不需要已有本地作业或本地质量结果；重要证据在命令中加 `-Important`，普通录音不加。`-CloudFirst` 沿用配置免费期与停用检查，失败或过期时保留回执，按 [项目规则](AGENTS.md) 本地兜底。不同内容的音频可以同时上传（原传输路线实测 6 条同时全部成功），内容相同的轮流。单声道 16 位 WAV 在程序内转采样，不启动 ffmpeg。
+普通录音用[统一文件入口](#一分钟使用)，由 `file-job` 调用云脚本并处理失败回退。明确归类为重要或专业录音时，可直接用下面的专用命令，无需已有本地作业或本地质量结果。`-CloudFirst` 沿用配置免费期与停用检查。不同内容的音频可以同时上传（原传输路线实测 6 条同时全部成功），内容相同的轮流。单声道 16 位 WAV 在程序内转采样，不启动 ffmpeg。
 
 ```powershell
-.\scripts\asr-professional-cloud.ps1 -Audio '<原录音绝对路径>' -CloudFirst -Json
 .\scripts\asr-professional-cloud.ps1 -Audio '<重要原录音绝对路径>' -CloudFirst -Important -Json
 ```
 
