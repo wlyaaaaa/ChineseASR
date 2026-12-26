@@ -60,7 +60,8 @@ function Invoke-AsrApi {
   }
 
   $JsonBody = $Body | ConvertTo-Json -Depth 8
-  return Invoke-RestMethod -Method $Method -Uri $Uri -ContentType 'application/json; charset=utf-8' -Body $JsonBody -TimeoutSec 5
+  # Submission probes duration (up to 30 s), hashes the source and persists the queue.
+  return Invoke-RestMethod -Method $Method -Uri $Uri -ContentType 'application/json; charset=utf-8' -Body $JsonBody -TimeoutSec 60
 }
 
 function Test-AsrApi {
@@ -179,7 +180,15 @@ if ($CacheDir) {
   $Payload.cache_dir = (Resolve-Path -LiteralPath $CacheDir).Path
 }
 
-$Submit = Invoke-AsrApi -Method 'POST' -Uri "$BaseUrl/jobs/transcribe" -Body $Payload
+try {
+  $Submit = Invoke-AsrApi -Method 'POST' -Uri "$BaseUrl/jobs/transcribe" -Body $Payload
+} catch {
+  if (-not $Json) { throw }
+  $Cause = $_.Exception.GetType().Name
+  if ($_.Exception.Response.StatusCode) { $Cause = "http_$([int]$_.Exception.Response.StatusCode)" }
+  @{status='failed'; error="local_submit_$Cause"} | ConvertTo-Json
+  exit 1
+}
 $StatusUri = "$BaseUrl/jobs/$($Submit.job.job_id)"
 $Status = $Submit
 $JobWait = [Diagnostics.Stopwatch]::StartNew()

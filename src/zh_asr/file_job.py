@@ -39,6 +39,8 @@ def _json_process(command: list[str], root: Path, timeout: int = 120, *, progres
     if progress_path is None:
         done = subprocess.run(command, cwd=root, capture_output=True, text=True,
                               encoding="utf-8-sig", timeout=timeout, **managed_popen_kwargs())
+        if done.returncode and not done.stdout.strip():
+            raise subprocess.CalledProcessError(done.returncode, command)
         return json.loads(done.stdout)
     started = time.monotonic()
     last_progress = time.time()
@@ -299,7 +301,7 @@ def _completed_local_bundle(state: dict, root: Path) -> dict:
         return {}
 
 
-def _local_status(state: dict, root: Path) -> dict:
+def _local_status(state: dict, root: Path, *, accepted: dict | None = None) -> dict:
     reused = _reuse(state["source_audio_sha256"], root)
     if reused.get("status") == "succeeded":
         return {**state, **reused, "error": ""}
@@ -307,7 +309,7 @@ def _local_status(state: dict, root: Path) -> dict:
     if recovered:
         return {**state, **recovered}
     try:
-        job = _http(API + "/jobs/" + state["local_job_id"])["job"]
+        job = accepted or _http(API + "/jobs/" + state["local_job_id"])["job"]
     except (OSError, ValueError, KeyError):
         state.pop("local_job_id", None)
         return {**state, "status": "queued", "route": "local", "cloud_attempted": True,
@@ -357,6 +359,18 @@ def _local_status(state: dict, root: Path) -> dict:
         if state["status"] == "failed":
             state.pop("local_job_id", None)
     return state
+
+
+def _submitted_job(root: Path, digest: str, started: float) -> dict | None:
+    # The API persists before queueing. A lost POST response must not prompt a second submission.
+    matches = []
+    for row in _read(root / "outputs/api/jobs.json").get("jobs", []):
+        request = row.get("request") or {}
+        if (row.get("job_id") and row.get("status") and row.get("created_at", 0) >= started
+                and request.get("audio_sha256") == digest and request.get("channel_index") is None
+                and request.get("mode") in {"strict", "long-strict"}):
+            matches.append(row)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
@@ -414,20 +428,34 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
         return {**state, "status": "failed", "error": wait_reason, "retryable": True}
     if wait_reason:
         return {**state, "status": "waiting_gpu", "error": wait_reason}
+    submitted_at = time.time()
+    state.pop("local_entry_error", None)
     try:
         local = _json_process(["pwsh", "-NoProfile", "-NonInteractive", "-File",
             str(root / "scripts/asr-smart.ps1"), "-Audio", str(audio), "-Mode", "strict",
-            "-WaitSec", "0", "-StartupTimeoutSec", "120", "-Json"], root, 150)
-        if local.get("reason") == "no_interactive_session":
-            return {**state, "status": "queued", "reason": "no_interactive_session", "error": ""}
-        if local.get("error") == "local_api_start_failed":
-            return {**state, "status": "failed", "error": local["error"], "retryable": True}
-        state.update(local_job_id=local["job_id"], job_id=local["job_id"],
-                     status=local["status"], out_dir=local.get("out_dir"), outputs=local.get("outputs", {}),
-                     local_started_at=time.time())
-        return _local_status(state, root)
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
-        return {**state, "status": "failed", "error": "local_entry_" + type(exc).__name__}
+            "-WaitSec", "0", "-StartupTimeoutSec", "120", "-Json"], root, 210)
+    except subprocess.CalledProcessError as exc:
+        local = {"error": f"local_entry_exit_{exc.returncode}"}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        local = {"error": "local_entry_" + type(exc).__name__}
+    if not isinstance(local, dict):
+        local = {}
+    if local.get("reason") == "no_interactive_session":
+        return {**state, "status": "queued", "reason": "no_interactive_session", "error": ""}
+    if local.get("error") == "local_api_start_failed":
+        return {**state, "status": "failed", "error": local["error"], "retryable": True}
+    accepted = None
+    if not local.get("job_id") or not local.get("status"):
+        diagnostic = local.get("error") or "local_entry_invalid_response"
+        accepted = _submitted_job(root, state["source_audio_sha256"], submitted_at)
+        if not accepted:
+            return {**state, "status": "failed", "error": diagnostic}
+        state["local_entry_error"] = diagnostic
+        local = accepted
+    state.update(local_job_id=local["job_id"], job_id=local["job_id"],
+                 status=local["status"], out_dir=local.get("out_dir"), outputs=local.get("outputs", {}),
+                 local_started_at=local.get("created_at", time.time()))
+    return _local_status(state, root, accepted=accepted)
 
 
 def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> dict:
@@ -466,7 +494,7 @@ def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> 
             else:
                 state.update(status="failed", transcript_completed=True,
                              error="transcript_readback_gap", gap=reused.get("gap", {}))
-        elif worker:
+        elif worker and not state.get("local_job_id"):
             try:
                 state = _work(audio, state, root, path)
             except Exception as exc:
