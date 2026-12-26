@@ -147,7 +147,7 @@ cd <repo-root>
 # 长音频，自适应引擎上限切片 + 断点续跑
 .\scripts\asr-smart.ps1 -Audio C:\path\to\long.wav -Mode long-strict -WaitSec 15 -Json
 
-# 明确的重要/专业录音显式复核；固定哈希的受管目标执行上传
+# 明确为重要或专业录音时，可显式复核，由 ChineseASR 直接上传
 .\scripts\asr-professional-cloud.ps1 -Audio C:\path\to\important.wav -Important -CloudUploadAuthorized -Json
 
 # 当前选定的普通存疑本地转写可作显式质量复核；不会被标成重要录音

@@ -77,7 +77,7 @@ long audio
 
 ## 本地 API / Smart 调用层
 
-面向 Codex 和自动化调用时，不直接长时间等待 `strict.ps1`。推荐路径是：
+AI 选中或后台提交的普通录音走 [`file-job` 统一入口](../README.md#一分钟使用)，用同一命令查询或接续。它在需要本地回退时调用下方流程。单独做本地转写或交叉核对时也可直接走这条路径，无需长时间等待 `strict.ps1`。
 
 ```text
 scripts\asr-smart.ps1
