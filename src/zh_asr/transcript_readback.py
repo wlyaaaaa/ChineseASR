@@ -442,7 +442,6 @@ def _long_text(path, obj, digest, job, *, search, row=None):
     manifest, final = path.parent / "manifest.json", path.parent / "transcript.md"
     data = json.loads(manifest.read_bytes())
     if (data.get("channel_selection") or data["run_fingerprint"] != obj["request"]["run_fingerprint"]
-            or obj["coverage"].get("gap_ms") or obj["coverage"].get("excluded_ranges_ms")
             or not long_transcript_available(obj)):
         return
     if row is None:
@@ -483,7 +482,8 @@ def _long_text(path, obj, digest, job, *, search, row=None):
 def _long_timing(root, row, manifest, obj, texts):
     """Bind each machine paragraph to its own clip. Shared edges have no unique owner."""
     from .long_audio import ChunkSpec, _globalize_chunk_objective
-    if row["quality"]["review"]["status"] != "completed" or row["evidence_status"] != "verified":
+    if (row["quality"]["review"]["status"] != "completed" or row["evidence_status"] != "verified"
+            or obj["coverage"].get("gap_ms") or obj["coverage"].get("excluded_ranges_ms")):
         return
     chunks = manifest["chunks"]
     segments, refs, total = [], {}, 0
@@ -540,11 +540,17 @@ def _strict_timing(root, row, obj):
         row["quality"]["review"] = {k: review[k] for k in ("status", "needs_review") if k in review}
         ref = {}
         parts = _aligned_sentences(root / "quality/single.alignment.json", obj["audio"]["analysis_sha256"],
-            [{"text": row["text"]}], ref, (obj["analysis"]["duration_ms"], review["alignment_model"]))
+            [{"text": text}], ref, (obj["analysis"]["duration_ms"], review["alignment_model"]))
         segments = [p for p in parts or () if p["start_ms"] < p["end_ms"]]
         if parts and len(segments) != len(parts):
             if row["segments"] or row["evidence_status"] != "verified" or review.get("status") != "completed":
                 return
+            # Preserve the old fully timed projection. Restore audit labels on new partial matches only.
+            original = _sentence_parts(row["text"])
+            if [strip_audit_markers(s).strip() for s in original] != [p["text"].strip() for p in parts]:
+                return
+            for part, raw in zip(parts, original, strict=True):
+                part["text"] = raw
             row["total_segments"] = len(parts)
         if segments:
             row["artifact"].update(ref)
