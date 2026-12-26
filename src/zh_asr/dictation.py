@@ -708,6 +708,11 @@ class DictationController:
         if reload and not recording.cancelled.is_set() and not self.quit_event.is_set():
             self.engine.load()
         while not recording.cancelled.is_set() and not self.quit_event.is_set():
+            if not reload and recording.submitted and recording.stopped.is_set():
+                # stop() marks capture stopped before flushing the final phrase under this lock.
+                with recording.audio_lock:
+                    if not recording.submitted_chunks:
+                        return False
             try:
                 self.engine.activate()
                 if recording.cancelled.is_set() or self.quit_event.is_set():
