@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .audio_outcome import validate_objective_result
-from .result_writer import extract_segments, text_sha256
+from .result_writer import extract_segments, extract_text, text_sha256
 from .sentence_alignment import sentence_alignment_failures
-from .text_comparison import normalize_comparison
+from .text_comparison import normalize_comparison, strip_audit_markers
 
 
 READBACK_SCHEMA = "chinese-asr.transcript-readback.v1"
@@ -164,16 +164,15 @@ def read_transcript_readback(
             else:
                 _record_rejection(rejected, job_id, reason, output_key)
 
-    cloud_candidates, cloud_rejections, cloud_scope = _read_cloud_result_candidates(
-        cloud_root,
-        requested_hash,
-    )
+    cloud_candidates, cloud_rejections, cloud_scope = _read_cloud_result_candidates(cloud_root, requested_hash)
     valid_candidates.extend(cloud_candidates)
     rejected.extend(cloud_rejections)
     lookup_scope.update(cloud_scope)
     batch_root = snapshot.parent.parent / "batch"
     valid_candidates.extend(_read_batch_candidates(batch_root, requested_hash, rejected))
     lookup_scope.update(kind="jobs_snapshot_cloud_and_batch_artifacts", batch_results_root=str(batch_root))
+    if snapshot.parent.name == "api":
+        valid_candidates.extend(_local_versions(snapshot, {requested_hash}, jobs, fallback=True))
 
     lookup_scope["valid_candidates"] = len(valid_candidates)
     lookup_scope["rejected_candidates"] = len(rejected)
@@ -226,25 +225,11 @@ def read_transcript_readback(
     lookup_scope["segments_with_valid_timestamps"] = selected["timed_segments"]
     lookup_scope["segments_without_usable_timestamps"] = selected["total_segments"] - selected["timed_segments"]
 
-    if not selected["segments"]:
-        return _response(
-            status="gap",
-            source_audio_sha256=requested_hash,
-            artifact=selected["artifact"],
-            quality=selected["quality"],
-            coverage=selected["coverage"],
-            evidence_status=selected["evidence_status"],
-            objective_outcome=selected["objective_outcome"],
-            selection_reason=selected["selection_reason"],
-            gap={
-                "code": "timestamps_unavailable",
-                "message": "The matching transcript has no valid segment timestamps.",
-            },
-            lookup_scope=lookup_scope,
-        )
-
+    gap = None if selected["segments"] else {
+        "code": "timestamps_unavailable", "message": "The matching transcript has no valid segment timestamps."}
     return _response(
-        status="ok",
+        status="gap" if gap else "ok",
+        gap=gap,
         source_audio_sha256=requested_hash,
         segments=selected["segments"],
         artifact=selected["artifact"],
@@ -257,7 +242,181 @@ def read_transcript_readback(
     )
 
 
-def _read_file_job_snapshot(snapshot: Path, digest: str) -> dict | None:
+_INVALID_RECORD = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RuntimeError)
+
+
+def read_transcript_versions(jobs_snapshot: Path | str, hashes=None) -> dict[str, list[dict]]:
+    """Read complete retained texts separately, preserving each version's own coverage and timing."""
+    snapshot = Path(jobs_snapshot).resolve()
+    wanted = None if hashes is None else {_normalize_sha256(h) for h in hashes}
+    try:
+        jobs = json.loads(snapshot.read_bytes())["jobs"]
+    except _INVALID_RECORD:
+        jobs = []
+    versions = {}
+    for version in _local_versions(snapshot, wanted, jobs):
+        versions.setdefault(version["source_audio_sha256"], []).append(version)
+    for path in snapshot.parent.parent.glob("cloud-jobs/*.result.json"):
+        try:
+            blob = path.read_bytes()
+            digest = _normalize_sha256(json.loads(blob)["source_audio_sha256"])
+            if wanted is not None and digest not in wanted:
+                continue
+            version, _, _ = _inspect_cloud_result_candidate(path, digest, blob)
+            if version and version["text"] and not version["coverage"]["gap_ms"] and not version["coverage"]["start_ms"]:
+                version["source_audio_sha256"] = digest
+                versions.setdefault(digest, []).append(version)
+        except _INVALID_RECORD:
+            continue
+    return {digest: sorted(rows, key=_candidate_sort_key) for digest, rows in versions.items()}
+
+
+def _local_versions(snapshot, wanted, jobs, *, fallback=False):
+    root = snapshot.parent.parent
+    indexed = {}
+    for job in jobs if isinstance(jobs, list) else []:
+        try:
+            indexed[_resolve_path(job["outputs"]["objective_result"])] = job
+        except _INVALID_RECORD:
+            continue
+    for file in (snapshot.parent / "file-jobs").glob("*.json"):
+        if _SHA256_RE.fullmatch(file.stem) and (wanted is None or file.stem in wanted):
+            job = _read_file_job_snapshot(snapshot, file.stem, indexed)
+            if job and job["outputs"].get("objective_result"):
+                indexed[_resolve_path(job["outputs"]["objective_result"])] = job
+    paths = set() if fallback else set(indexed)
+    if snapshot.parent.name == "api":
+        for pattern in ("api/*/*.objective-result.json", "api/*/objective-result.json",
+                        "api/*/*/objective-result.json", "deferred-*/*/*.objective-result.json"):
+            paths.update(root.glob(pattern))
+        if not fallback:
+            paths.update(root.glob("batch/*/*/batch-item.json"))
+    for path in sorted(paths):
+        try:
+            batch = path.name == "batch-item.json"
+            obj = json.loads(path.read_bytes())
+            digest = _normalize_sha256(obj["identity"]["audio_sha256"] if batch else obj["audio"]["raw_sha256"])
+            if wanted is not None and digest not in wanted:
+                continue
+            if batch:
+                item = _read_batch_candidates(path.parent, digest, [], paths=[path])[0]
+                if item.get("text"):
+                    yield {**item, "source_audio_sha256": digest}
+                continue
+            job = indexed.get(path)
+            if job and (job.get("status") not in (None, "succeeded") or _normalize_sha256(job["request"]["audio_sha256"]) != digest
+                        or fallback and obj["request"]["mode"] != "strict"):
+                continue
+            job_info = job or {"job_id": str(path)}
+            version = _local_text(path, obj, digest, job_info, fallback)
+            if isinstance(version, list):
+                for raw in version:
+                    yield {**raw, "source_audio_sha256": digest}
+            elif version and version["text"] and (not fallback or not job or version["segments"]):
+                yield {**version, "source_audio_sha256": digest}
+        except _INVALID_RECORD:
+            continue
+
+
+def _body(path):
+    return path.read_text(encoding="utf-8").partition("\n## Transcript\n")[2].strip()
+
+
+def _local_text(path, obj, digest, job, fallback):
+    if (obj["objective_outcome"] != "speech_transcribed" or obj["coverage"]["status"] != "complete"
+            or obj["coverage"].get("gap_ms") or obj["coverage"].get("excluded_ranges_ms")):
+        return
+    mode = obj["request"]["mode"]
+    if mode == "long-strict":
+        return _long_text(path, obj, digest, job)
+    if mode not in ("quick", "strict") or obj["transcript_available"] is not True:
+        return
+    raw = next((r for r in obj["raw_artifacts"] if r["role"] == "lexical_primary"), None)
+    row, _ = _inspect_candidate(job=job, request_hash=digest, output_key="raw_json",
+        raw_value=str(path.parent / raw["path"]), objective_path=path, allow_untimed=not fallback)
+    if not row:
+        return
+    final = path.with_name(path.name.removesuffix(".objective-result.json") + ".md")
+    if mode == "strict":
+        from .audit import validate_strict_artifact_bundle
+        receipt, data = _read_batch_record(obj["strict_receipt"], path.parent)
+        files = {k: path.parent / r["path"] for k, r in json.loads(data)["artifacts"].items()}
+        status, errors = validate_strict_artifact_bundle({**files, "receipt": receipt["path"]})
+        if status not in ("verified", "provisional"):
+            if not fallback and not job.get("artifact") and errors and all(
+                    e["error"].endswith(" raw text does not match strict audit engine_evidence text") for e in errors):
+                # Individual engine results remain independently bound. They cannot supply a reviewed file or timing.
+                rows = []
+                for ref in obj["raw_artifacts"]:
+                    raw_row, _ = _inspect_candidate(job=job, request_hash=digest, output_key=ref["role"],
+                        raw_value=str(path.parent / ref["path"]), objective_path=path)
+                    if raw_row and raw_row["text"]:
+                        raw_row["artifact"]["unreviewed"] = True
+                        raw_row["quality"].update(status="unknown", needs_review=True)
+                        raw_row.update(evidence_status="unavailable", segments=[], total_segments=0, timed_segments=0,
+                                       selection_reason="Unreviewed engine text only. Strict audit did not match.")
+                        rows.append(raw_row)
+                return rows
+            return
+        final = files["final"]
+        row["evidence_status"] = status
+        row["text"] = _body(final)
+        row["artifact"]["receipt"] = receipt
+        _strict_timing(path.parent, row, obj)
+    elif _body(final) != row["text"]:
+        return
+    row["artifact"]["transcript"] = {"path": str(final)}
+    return row
+
+
+def _long_text(path, obj, digest, job):
+    from .audio_outcome import long_transcript_available
+    manifest, final = path.parent / "manifest.json", path.parent / "transcript.md"
+    data = json.loads(manifest.read_bytes())
+    if (data.get("channel_selection") or data["run_fingerprint"] != obj["request"]["run_fingerprint"]
+            or not long_transcript_available(obj)):
+        return
+    row = _read_long_transcript({**job, "outputs": dict(manifest=manifest, transcript=final)}, digest, path)
+    if not row:
+        return
+    sections = re.split(r"(?m)^### (chunk-\d+) \[.*?\]\s*", _body(final))
+    texts, previous = [], ""
+    for chunk, child, key, body in zip(data["chunks"], obj["children"], sections[1::2], sections[2::2], strict=True):
+        outputs = chunk["outputs"]
+        ref, _ = _read_batch_record(child["strict_receipt"], Path(outputs["receipt"]).parent)
+        if key != chunk["chunk_id"] or key != child["chunk_id"] or Path(ref["path"]) != Path(outputs["receipt"]):
+            return
+        raw = _body(Path(outputs["final"]))
+        overlap = re.match(r"<!-- timestamp-supported-overlap-removed: (\d+) chars -->\s*", body)
+        size = int(overlap[1]) if overlap else 0
+        text = body[overlap.end() if overlap else 0:].strip()
+        if size and (size > len(raw) or not previous.endswith(raw[:size])):
+            return
+        if text != (raw[size:].strip() or ("[与上一分块精确重叠]" if raw else "[听不清]")):
+            return
+        if child["objective_outcome"] == "speech_transcribed" and not strip_audit_markers(raw).strip():
+            return
+        previous = raw
+        texts.append(text)
+    return {**row, "text": "\n".join(texts)}
+
+
+def _strict_timing(root, row, obj):
+    text = strip_audit_markers(row["text"]).strip()
+    if "".join(s["text"] for s in row["segments"]) != text:
+        row.update(segments=[], total_segments=0, timed_segments=0)
+    try:
+        review = json.loads((root / "quality.review.json").read_bytes())
+        row["quality"]["review"] = {k: review[k] for k in ("status", "needs_review") if k in review}
+        segments = _aligned_sentences(root / "quality/single.alignment.json", obj["audio"]["analysis_sha256"],
+            [{"text": text}], row["artifact"], (obj["analysis"]["duration_ms"], review["alignment_model"]))
+        if segments:
+            row.update(segments=segments, total_segments=len(segments), timed_segments=len(segments))
+    except _INVALID_RECORD:
+        pass
+
+
+def _read_file_job_snapshot(snapshot: Path, digest: str, indexed=None) -> dict | None:
     """One SHA-addressed record keeps successful local artifacts past API pruning."""
     try:
         state = json.loads((snapshot.parent / "file-jobs" / (digest + ".json")).read_bytes())
@@ -267,6 +426,8 @@ def _read_file_job_snapshot(snapshot: Path, digest: str) -> dict | None:
             return None
         artifact = state.get("artifact", {})
         outputs = dict(state.get("outputs", {}))
+        if indexed is not None and artifact.get("objective_result", {}).get("path"):
+            indexed[_resolve_path(artifact["objective_result"]["path"])] = {"status": "invalid"}
         for key in ("raw_json", "objective_result", "manifest", "transcript"):
             ref = artifact.get(key)
             if not isinstance(ref, Mapping) or not ref.get("path"):
@@ -318,9 +479,9 @@ def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: P
         return None
 
 
-def _read_batch_candidates(root: Path, requested_hash: str, rejected: list) -> list[dict[str, Any]]:
+def _read_batch_candidates(root: Path, requested_hash: str, rejected: list, *, paths=None) -> list[dict[str, Any]]:
     candidates = []
-    for path in sorted(root.rglob("batch-item.json")):
+    for path in sorted(root.rglob("batch-item.json")) if paths is None else paths:
         matches = False
         try:
             state = json.loads(path.read_bytes())
@@ -360,6 +521,15 @@ def _read_batch_candidates(root: Path, requested_hash: str, rejected: list) -> l
                 total_segments=0, timed_segments=0, quality=quality, coverage=objective["coverage"],
                 evidence_status=evidence, objective_outcome=objective["objective_outcome"], artifact=artifact,
                 selection_reason="Selected a hash-bound batch transcript by the existing candidate priority.")
+            verified = _local_text(Path(objective_ref["path"]), objective, requested_hash, candidate, paths is None)
+            if verified and verified["artifact"]["transcript"]["path"] == final_ref["path"]:
+                if "alignment" in verified["artifact"] and quality.get("review", {}).get("status") == "unavailable":
+                    verified["artifact"].pop("alignment")
+                    verified.update(segments=[], total_segments=0, timed_segments=0)
+                candidates.append({**verified, "quality": quality, "artifact": {**verified["artifact"], **artifact}})
+                continue
+            if paths is not None:
+                continue
             for ref in objective.get("raw_artifacts", []):
                 parsed, _ = _inspect_candidate(job={**candidate, "request": identity}, request_hash=requested_hash,
                     output_key="batch_raw", raw_value=str(_resolve_path(ref["path"], Path(objective_ref["path"]).parent)),
@@ -401,20 +571,13 @@ def _response(
         "source_audio_sha256": source_audio_sha256,
         "segments": list(segments or []),
     }
-    if artifact is not None:
-        result["artifact"] = copy.deepcopy(dict(artifact))
-    if quality is not None:
-        result["quality"] = copy.deepcopy(dict(quality))
-    if coverage is not None:
-        result["coverage"] = copy.deepcopy(dict(coverage))
-    if evidence_status is not None:
-        result["evidence_status"] = evidence_status
-    if objective_outcome is not None:
-        result["objective_outcome"] = objective_outcome
-    if selection_reason is not None:
-        result["selection_reason"] = selection_reason
-    if gap is not None:
-        result["gap"] = copy.deepcopy(dict(gap))
+    for key, value in (("artifact", artifact), ("quality", quality), ("coverage", coverage), ("gap", gap)):
+        if value is not None:
+            result[key] = copy.deepcopy(dict(value))
+    for key, label in (("evidence_status", evidence_status), ("objective_outcome", objective_outcome),
+                       ("selection_reason", selection_reason)):
+        if label is not None:
+            result[key] = label
     result["lookup_scope"] = copy.deepcopy(dict(lookup_scope or {}))
     return result
 
@@ -462,10 +625,7 @@ def _read_cloud_result_candidates(
         if not result_path.is_file():
             continue
         scope["cloud_result_files_examined"] += 1
-        candidate, matches_source, reason = _inspect_cloud_result_candidate(
-            result_path,
-            requested_hash,
-        )
+        candidate, matches_source, reason = _inspect_cloud_result_candidate(result_path, requested_hash)
         if not matches_source:
             continue
         scope["matching_cloud_results"] += 1
@@ -473,21 +633,18 @@ def _read_cloud_result_candidates(
         if candidate is not None:
             candidates.append(candidate)
         else:
-            _record_rejection(
-                rejected,
-                result_path.name.removesuffix(".result.json"),
-                reason,
-                "cloud_result",
-            )
+            _record_rejection(rejected, result_path.name.removesuffix(".result.json"), reason, "cloud_result")
     return candidates, rejected, scope
 
 
 def _inspect_cloud_result_candidate(
     result_path: Path,
     requested_hash: str,
+    result_bytes: bytes | None = None,
 ) -> tuple[dict[str, Any] | None, bool, str]:
     try:
-        result_bytes = result_path.read_bytes()
+        if result_bytes is None:
+            result_bytes = result_path.read_bytes()
         result = json.loads(result_bytes)
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None, False, ""
@@ -508,10 +665,8 @@ def _inspect_cloud_result_candidate(
         or result.get("cloud_upload_performed") is not True
     ):
         return None, True, "cloud_result_not_succeeded"
-    if (
-        result.get("purpose") != expected_purpose
-        or result.get("important_only") is not expected_important_only
-    ):
+    if result.get("important_only") is not expected_important_only or (
+            result.get("purpose") != expected_purpose and not _original_important(result, expected_important_only)):
         return None, True, "cloud_result_purpose_invalid"
     job_id = str(result.get("job_id") or "").strip()
     model = str(result.get("model") or "").strip()
@@ -552,11 +707,26 @@ def _inspect_cloud_result_candidate(
             "chunks": chunk_metadata,
         },
     }
-    aligned = _aligned_sentences(result_path.with_suffix(".alignment.json"), requested_hash, segments, artifact)
+    text = "\n".join(s["text"].strip() for s in segments)
+    aligned = None
+    if result.get("text", text) != text:
+        # The original writer removed literal suffix/prefix overlaps of 2..200 characters.
+        merged, previous = [], ""
+        for segment in segments:
+            value = segment["text"].strip()
+            size = next((n for n in range(min(200, len(previous), len(value)), 1, -1) if previous.endswith(value[:n])), 0)
+            merged.append(value[size:].strip())
+            previous = value
+        text = "\n".join(filter(None, merged))
+        if "purpose" not in result and result["text"] != text:
+            return None, True, "cloud_result_transcript_mismatch"
+    else:
+        aligned = _aligned_sentences(result_path.with_suffix(".alignment.json"), requested_hash, segments, artifact)
     return (
         {
             "job_id": job_id,
             "engine": model,
+            "text": text if result.get("text", text) == text else "",
             "segments": aligned or segments,
             "total_segments": len(aligned or chunks),
             "timed_segments": len(aligned or segments),
@@ -579,13 +749,33 @@ def _inspect_cloud_result_candidate(
     )
 
 
-def _aligned_sentences(path, digest, chunks, artifact):
-    """Keep the cloud text; only borrow timing bound to this exact text and audio."""
+def _original_important(result, important):
+    keys = ("schema job_id model provider provider_endpoint important_only status error_code error_message "
+            "credential_result cloud_upload_performed text chunks started_utc completed_utc source_audio_sha256 source_audio_bytes")
+    return (important and set(result) == set(keys.split()) and result["model"] == "qwen-audio-3.0-asr-flash"
+            and result["provider"] == "aliyun-bailian" and result["provider_endpoint"] ==
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+            and result["started_utc"] and result["completed_utc"] and result["error_code"] == result["error_message"] == ""
+            and isinstance(result["text"], str) and result["text"].strip() and isinstance(result["chunks"], list)
+            and all(isinstance(c, dict) and set(c) == {"index", "start_ms", "end_ms", "audio_sha256",
+                    "provider_request_id", "text"} for c in result["chunks"]))
+
+
+def _aligned_sentences(path, digest, chunks, artifact, local=None):
+    """Accept timing bound to this exact text and audio."""
     try:
         raw = path.read_bytes()
         data = json.loads(raw)
         text = "".join(s["text"] for s in chunks).strip()
-        if (data["schema"] != "zh_asr.alignment-entry.v1" or data["status"] != "succeeded"
+        if local:
+            if (data["schema"] != "zh_asr.forced_alignment.v1" or data["text"] != text or not digest
+                    or not local[1] or (data["duration_ms"], data["model_identity"]) != local):
+                return
+            data["words"] = [dict(word=i["text"], start=i["start_ms"]/1000, end=i["end_ms"]/1000) for i in data["items"]]
+            data["duration_seconds"] = data["duration_ms"]/1000
+        elif data["schema"] != "zh_asr.alignment-entry.v1":
+            return
+        if (data["status"] != "succeeded"
                 or data["audio_sha256"] != digest or data["text_sha256"] != text_sha256(text)
                 or data["exact_text_coverage"] is not True):
             return
@@ -606,7 +796,7 @@ def _aligned_sentences(path, digest, chunks, artifact):
             if start >= previous:
                 return
             sentences.append(dict(text=part, start_ms=start, end_ms=previous, speaker=None,
-                                  timestamp_granularity="sentence", raw_path=f"$.words[{first}:{index}]"))
+                                  timestamp_granularity="sentence", raw_path=f"$.{'items' if local else 'words'}[{first}:{index}]"))
         if index == len(words) and sentences:
             artifact["alignment"] = dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
             return sentences
@@ -708,6 +898,7 @@ def _inspect_candidate(
     output_key: str,
     raw_value: str,
     objective_path: Path,
+    allow_untimed: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     job_id = str(job.get("job_id") or "")
     try:
@@ -765,9 +956,10 @@ def _inspect_candidate(
         raw_payload = json.loads(raw_bytes)
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None, "raw_artifact_unreadable"
-    if sentence_alignment_failures(raw_payload):
+    drift = sentence_alignment_failures(raw_payload)
+    if drift and not allow_untimed:
         return None, "sentence_timestamps_misaligned"
-    segments, total_segments, timed_segments = _normalize_segments(raw_payload)
+    segments, total_segments, timed_segments = ([], 0, 0) if drift else _normalize_segments(raw_payload)
     request = job.get("request")
     request = request if isinstance(request, Mapping) else {}
     engine = str(raw_ref.get("engine") or request.get("engine") or "unknown")
@@ -813,6 +1005,7 @@ def _inspect_candidate(
         {
             "job_id": job_id,
             "engine": engine,
+            "text": extract_text(raw_payload),
             "segments": segments,
             "total_segments": total_segments,
             "timed_segments": timed_segments,
