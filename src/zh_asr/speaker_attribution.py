@@ -124,6 +124,15 @@ def attribute_segments(
     anonymous_speakers: dict[str, str] = {}
     projected: list[dict[str, Any]] = []
     has_gap = False
+    if not segments and isinstance(transcript_value, Mapping):
+        # A word alignment can contain speech text but no attributable sentences.
+        words = transcript_value.get("words")
+        has_gap = isinstance(words, list) and any(
+            isinstance(item, Mapping)
+            and isinstance(item.get("word"), str)
+            and extract_segments(item["word"])
+            for item in words
+        )
     for segment in segments:
         status, candidate_role, basis = _attribute_segment(
             segment,
