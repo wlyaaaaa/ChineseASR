@@ -567,9 +567,22 @@ def _selected_local_channel(objective, directory, manifest=None):
                for item in json.loads(audit)["engine_evidence"])
 
 
+def _long_review(path):
+    summary = dict(status="unknown", needs_review=None, lexical_truth_verified=False)
+    try:
+        review = json.loads(path.read_bytes())
+        if (review["schema"] == "zh_asr.quality_review.v1"
+                and review["status"] in {"completed", "degraded", "failed"}
+                and isinstance(review["needs_review"], bool)):
+            summary.update(status=review["status"], needs_review=review["needs_review"])
+    except _INVALID_RECORD:
+        pass
+    return summary
+
+
 def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: Path, *, search=False) -> dict | None:
     """Retain validated long-form text without inventing sentence timestamps."""
-    from .service import _long_manifest_evidence, _quality_review_projection
+    from .service import _long_manifest_evidence
     try:
         outputs = job["outputs"]
         manifest_path = _resolve_path(outputs["manifest"])
@@ -593,8 +606,7 @@ def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: P
         for key, path in (("transcript", transcript), ("manifest", manifest_path), ("objective_result", objective_path)):
             data = path.read_bytes()
             refs[key] = dict(path=str(path), sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
-        review = manifest_path.with_name("quality.review.json")
-        summary = _quality_review_projection({"quality_review": str(review)} if review.is_file() else {})
+        summary = _long_review(manifest_path.with_name("quality.review.json"))
         return dict(job_id=str(job.get("job_id") or ""), engine=manifest.get("resolved_primary_engine", "unknown"),
             segments=[], total_segments=0, timed_segments=0, evidence_status=evidence,
             objective_outcome=objective["objective_outcome"],
