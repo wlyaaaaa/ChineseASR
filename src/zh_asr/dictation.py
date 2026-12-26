@@ -323,6 +323,12 @@ class Recording:
     captured_samples: int = 0
     submitted_chunks: int = 0
 
+    def capture_failed(self, message: str) -> None:
+        self.error = message
+        # Stop collecting, but let the worker finish phrases already queued.
+        if not self.submitted_chunks:
+            self.cancelled.set()
+
 
 class DictationController:
     """The UI never waits for a driver, model load, inference or GPU cleanup."""
@@ -501,8 +507,7 @@ class DictationController:
             try:
                 stream.stop()
             except Exception:
-                recording.error = "麦克风连接已中断，请重新连接或选择其他设备"
-                recording.cancelled.set()
+                recording.capture_failed("麦克风连接已中断，请重新连接或选择其他设备")
                 LOG.exception("microphone stop failed")
             finally:
                 try:
@@ -516,42 +521,30 @@ class DictationController:
 
     def _audio_callback(self, recording: Recording, data, status) -> None:
         with recording.audio_lock:
-            if recording.stopped.is_set() or recording.cancelled.is_set():
+            if recording.stopped.is_set() or recording.cancelled.is_set() or recording.error:
                 return
-            try:
-                if status:
-                    recording.cancelled.set()
-                    recording.error = "录音发生丢帧，请重新连接或选择其他麦克风"
-                    self.host.post_to_ui(
-                        lambda r=recording: self._stop_failed_callback_recording(r)
-                    )
+            if status:
+                recording.capture_failed("录音发生丢帧，请重新连接或选择其他麦克风")
+            elif recording.segmenter is None:
+                recording.capture_failed("麦克风采样率尚未准备好，请重新开始听写")
+            else:
+                try:
+                    recording.captured_samples += len(data)
+                    for chunk in recording.segmenter.feed(data[:, 0]):
+                        recording.chunks.put(chunk)
+                        recording.submitted_chunks += 1
                     return
-                segmenter = recording.segmenter
-                if segmenter is None:
-                    recording.cancelled.set()
-                    recording.error = "麦克风采样率尚未准备好，请重新开始听写"
-                    self.host.post_to_ui(
-                        lambda r=recording: self._stop_failed_callback_recording(r)
-                    )
-                    return
-                recording.captured_samples += len(data)
-                for chunk in segmenter.feed(data[:, 0]):
-                    recording.submitted_chunks += 1
-                    recording.chunks.put(chunk)
-            except Exception:
-                LOG.exception("microphone callback failed")
-                recording.cancelled.set()
-                recording.error = "录音处理发生错误，请重新开始听写"
-                self.host.post_to_ui(
-                    lambda r=recording: self._stop_failed_callback_recording(r)
-                )
+                except Exception:
+                    LOG.exception("microphone callback failed")
+                    recording.capture_failed("录音处理发生错误，请重新开始听写")
+            self.host.post_to_ui(lambda r=recording: self._stop_failed_callback_recording(r))
 
     def _stop_failed_callback_recording(self, recording: Recording) -> None:
         """A stale PortAudio callback must never stop the following recording."""
 
         if self.recording is not recording:
             return
-        self.stop(cancel=True)
+        self.stop(cancel=recording.cancelled.is_set())
         if self.recording is recording:
             self.host.show("录音发生错误", recording.error, error=True)
 
@@ -570,11 +563,12 @@ class DictationController:
                 recording.stopped.set()  # Stop accepting samples before touching a driver.
                 tail = (
                     recording.segmenter.flush()
-                    if not cancel and recording.segmenter is not None
+                    if not cancel and not recording.error and recording.segmenter is not None
                     else None
                 )
                 if tail is not None and not cancel:
                     recording.chunks.put(tail)
+                    recording.submitted_chunks += 1
                 recording.chunks.put(None)
                 self.audio_commands.put(("close", recording))
         LOG.info(
