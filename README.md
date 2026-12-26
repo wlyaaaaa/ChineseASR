@@ -177,7 +177,9 @@ cd <repo-root>
 该命令从 `jobs.json`、单文件回执和同一输出根下的 API 旧任务、延后任务、批处理及云结果中查找原音对应的稿件。不读取原音频，不启动服务或模型，不创建数据库、缓存或新结果。
 本地识别已完成、API 收尾失败时，回读会同时检查同一任务的单文件恢复回执。原音哈希、产物和时间戳仍按原规则校验，原始失败记录保留。
 
-批量检索用 `zh_asr.transcript_readback.read_transcript_versions(jobs_snapshot, hashes)`，传入 `jobs.json` 路径和原音 SHA-256 集合。按原音返回各版独立的 `text`、`artifact`、`quality`、`coverage` 和 `segments`。只在同版文字和音频均能核对时提供句时，缺时间保留文字。长稿逐块核对回执和合并文字。双路校对出现原文转换差异时，能独立核验的短稿引擎原文标记 `artifact.unreviewed=true`，无定稿和句时。初版云端重要稿仅在完整符合当时专用格式时认定用途，不改变新任务的上传条件。
+批量检索用 `zh_asr.transcript_readback.read_transcript_versions(jobs_snapshot, hashes)`，传入 `jobs.json` 路径和原音 SHA-256 集合。按原音返回各版独立的 `text`、`artifact`、`quality`、`coverage` 和 `segments`。只在同版文字和音频均能核对时提供句时，缺时间保留文字。快速稿可从与原始结果一致的稿件表头恢复“不适用双路校对”标记，保留原置信度。初版云端重要稿仅在完整符合当时专用格式时认定用途，不改变新任务的上传条件。
+
+长稿逐块核对回执和合并文字。双路校对未通过时，能独立核验的短稿引擎原文，以及逐节与同一主引擎原文、回执和来源一致的留存整篇长稿，仅作为 `artifact.unreviewed=true` 的未审线索供检索，无句时。缺少整稿不会用分块补拼。严格证据状态和任务复用条件不变。
 
 也会按原音 SHA-256 查询快照所属 `outputs\batch` 下的 `batch-item.json`，校验并返回 `artifact.transcript` 稿件路径、原始质量与覆盖信息（`quality.review` 保留复核状态和 `needs_review`，`quality.audit` 保留严格审计的 `conflict` 等状态）；单条与批量并存时沿用现有优先规则，其他稿件位置见 `lookup_scope.alternatives`，只有稿件而无可回读时间段时仍返回 `gap / timestamps_unavailable`，不会当作没有转写。
 它同时核对 `job.request.audio_sha256`、objective sidecar（目标结果旁路文件）的 `audio.raw_sha256` 与
