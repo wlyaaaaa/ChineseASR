@@ -147,6 +147,14 @@ def read_transcript_readback(
             if request.get("mode") == "long-strict":
                 candidate = _read_long_transcript(job, request_hash, objective_path)
                 if candidate is not None:
+                    root = objective_path.parent
+                    if (_same_path(_resolve_path(outputs["manifest"]), root / "manifest.json")
+                            and _same_path(_resolve_path(outputs["transcript"]), root / "transcript.md")):
+                        try:
+                            _long_text(objective_path, json.loads(objective_path.read_bytes()),
+                                       request_hash, job, search=False, row=candidate)
+                        except _INVALID_RECORD:
+                            pass
                     valid_candidates.append(candidate)
                     continue
             _record_rejection(rejected, job_id, "raw_artifact_reference_missing")
@@ -429,14 +437,16 @@ def _local_text(path, obj, digest, job, fallback):
     return row
 
 
-def _long_text(path, obj, digest, job, *, search):
+def _long_text(path, obj, digest, job, *, search, row=None):
     from .audio_outcome import long_transcript_available
     manifest, final = path.parent / "manifest.json", path.parent / "transcript.md"
     data = json.loads(manifest.read_bytes())
     if (data.get("channel_selection") or data["run_fingerprint"] != obj["request"]["run_fingerprint"]
+            or obj["coverage"].get("gap_ms") or obj["coverage"].get("excluded_ranges_ms")
             or not long_transcript_available(obj)):
         return
-    row = _read_long_transcript({**job, "outputs": dict(manifest=manifest, transcript=final)}, digest, path, search=search)
+    if row is None:
+        row = _read_long_transcript({**job, "outputs": dict(manifest=manifest, transcript=final)}, digest, path, search=search)
     if not row:
         return
     body = _body(final)
@@ -464,7 +474,61 @@ def _long_text(path, obj, digest, job, *, search):
             return
         previous = raw
         texts.append(text)
-    return row if "text" in row else {**row, "text": "\n".join(texts)}
+    if "text" not in row:
+        row["text"] = "\n".join(texts)
+        _long_timing(path.parent, row, data, obj, texts)
+    return row
+
+
+def _long_timing(root, row, manifest, obj, texts):
+    """Bind each machine paragraph to its own clip. Shared edges have no unique owner."""
+    from .long_audio import ChunkSpec, _globalize_chunk_objective
+    if row["quality"]["review"]["status"] != "completed" or row["evidence_status"] != "verified":
+        return
+    chunks = manifest["chunks"]
+    segments, refs, total = [], {}, 0
+    try:
+        model = json.loads((root / "quality.review.json").read_bytes())["alignment_model"]
+        duration = obj["request"]["duration_ms"]
+        if chunks[0]["start_ms"] != 0 or chunks[-1]["end_ms"] != duration:
+            return
+        for i, (c, child, text) in enumerate(zip(chunks, obj["children"], texts, strict=True)):
+            start, end = c["start_ms"], c["end_ms"]
+            left = chunks[i - 1]["end_ms"] if i else 0
+            right = chunks[i + 1]["start_ms"] if i + 1 < len(chunks) else duration
+            if not (0 <= start <= left <= end <= duration and start <= right <= end):
+                return
+            spec = ChunkSpec(c["chunk_id"], c["index"], start, end, Path(c["audio_path"]))
+            outputs = c["outputs"]
+            saved = json.loads(Path(outputs["objective_result"]).read_bytes())
+            if (_globalize_chunk_objective(dict(saved, chunk_id=spec.chunk_id), spec) != child
+                    or child["audio"]["coverage"]["start_ms"] != start
+                    or child["audio"]["coverage"]["end_ms"] != end):
+                return
+            path = root / "quality" / (spec.chunk_id + ".alignment.json")
+            ref = {}
+            parts = None
+            if (child["objective_outcome"] == "speech_transcribed" and child["audio"]["raw_sha256"]
+                    and Path(outputs.get("alignment_json") or "") == path):
+                parts = _aligned_sentences(path, child["audio"]["raw_sha256"], [{"text": text}], ref,
+                                           (end - start, model))
+            if not parts:
+                total += max(1, len(_sentence_parts(text)))
+                continue
+            total += len(parts)
+            for part in parts:
+                a, b = start + part["start_ms"], start + part["end_ms"]
+                if left <= a < b <= right:
+                    refs[spec.chunk_id] = ref["alignment"]
+                    segments.append(dict(part, start_ms=a, end_ms=b,
+                                         raw_path=f"$.chunks[{i}]" + part["raw_path"][1:]))
+    except _INVALID_RECORD:
+        return
+    row["total_segments"] = total
+    if segments:
+        row["artifact"]["chunk_alignments"] = refs
+        row.update(segments=segments, timed_segments=len(segments),
+                   selection_reason="Sentence times from matching machine transcript clips only.")
 
 
 def _strict_timing(root, row, obj):
@@ -474,10 +538,17 @@ def _strict_timing(root, row, obj):
     try:
         review = json.loads((root / "quality.review.json").read_bytes())
         row["quality"]["review"] = {k: review[k] for k in ("status", "needs_review") if k in review}
-        segments = _aligned_sentences(root / "quality/single.alignment.json", obj["audio"]["analysis_sha256"],
-            [{"text": text}], row["artifact"], (obj["analysis"]["duration_ms"], review["alignment_model"]))
+        ref = {}
+        parts = _aligned_sentences(root / "quality/single.alignment.json", obj["audio"]["analysis_sha256"],
+            [{"text": row["text"]}], ref, (obj["analysis"]["duration_ms"], review["alignment_model"]))
+        segments = [p for p in parts or () if p["start_ms"] < p["end_ms"]]
+        if parts and len(segments) != len(parts):
+            if row["segments"] or row["evidence_status"] != "verified" or review.get("status") != "completed":
+                return
+            row["total_segments"] = len(parts)
         if segments:
-            row.update(segments=segments, total_segments=len(segments), timed_segments=len(segments))
+            row["artifact"].update(ref)
+            row.update(segments=segments, total_segments=len(parts), timed_segments=len(segments))
     except _INVALID_RECORD:
         pass
 
@@ -663,8 +734,10 @@ def _read_batch_candidates(root: Path, requested_hash: str, rejected: list, *, p
                 selection_reason="Selected a hash-bound batch transcript by the existing candidate priority.")
             verified = _local_text(Path(objective_ref["path"]), objective, requested_hash, candidate, paths is None)
             if verified and verified["artifact"]["transcript"]["path"] == final_ref["path"]:
-                if "alignment" in verified["artifact"] and quality.get("review", {}).get("status") == "unavailable":
-                    verified["artifact"].pop("alignment")
+                if ({"alignment", "chunk_alignments"} & verified["artifact"].keys()
+                        and quality.get("review", {}).get("status") == "unavailable"):
+                    verified["artifact"].pop("alignment", None)
+                    verified["artifact"].pop("chunk_alignments", None)
                     verified.update(segments=[], total_segments=0, timed_segments=0)
                 if verified["artifact"].get("unreviewed"):
                     quality.update(verified["quality"])
@@ -905,12 +978,17 @@ def _original_important(result, important):
                     "provider_request_id", "text"} for c in result["chunks"]))
 
 
+def _sentence_parts(text):
+    return re.findall(r"[^，。！？；\n]+[，。！？；\n]*", text)
+
+
 def _aligned_sentences(path, digest, chunks, artifact, local=None):
     """Accept timing bound to this exact text and audio."""
     try:
         raw = path.read_bytes()
         data = json.loads(raw)
-        text = "".join(s["text"] for s in chunks).strip()
+        original = "".join(s["text"] for s in chunks).strip()
+        text = strip_audit_markers(original).strip() if local else original
         if local:
             if (data["schema"] != "zh_asr.forced_alignment.v1" or data["text"] != text or not digest
                     or not local[1] or (data["duration_ms"], data["model_identity"]) != local):
@@ -925,8 +1003,8 @@ def _aligned_sentences(path, digest, chunks, artifact, local=None):
             return
         words, sentences, index, previous = data["words"], [], 0, 0
         limit = round(data["duration_seconds"] * 1000)
-        for part in re.findall(r"[^，。！？；\n]+[，。！？；\n]*", text):
-            target, matched, first = normalize_comparison(part), "", index
+        for part in _sentence_parts(original):
+            target, matched, first = normalize_comparison(strip_audit_markers(part) if local else part), "", index
             while len(matched) < len(target):
                 word = words[index]
                 start, end = round(word["start"] * 1000), round(word["end"] * 1000)
@@ -937,7 +1015,8 @@ def _aligned_sentences(path, digest, chunks, artifact, local=None):
             if matched != target or first == index:
                 return
             start = round(words[first]["start"] * 1000)
-            if start >= previous:
+            # Local callers count zero-duration parts as missing and never publish their times.
+            if start >= previous and not local:
                 return
             sentences.append(dict(text=part, start_ms=start, end_ms=previous, speaker=None,
                                   timestamp_granularity="sentence", raw_path=f"$.{'items' if local else 'words'}[{first}:{index}]"))
@@ -1287,8 +1366,12 @@ def _select_candidate(candidates: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _candidate_sort_key(candidate: Mapping[str, Any]) -> tuple[Any, ...]:
+    # Keep existing usable timelines (including a different draft's cloud chunks) ahead of partial additions.
+    partial = (candidate.get("total_segments") != candidate.get("timed_segments")
+               and bool({"alignment", "chunk_alignments"} & candidate.get("artifact", {}).keys()))
     return (
         -int(bool(candidate.get("timed_segments"))),
+        int(partial),
         -_evidence_rank(str(candidate.get("evidence_status") or "")),
         -_quality_rank(candidate.get("quality")),
         -_coverage_rank(candidate.get("coverage")),

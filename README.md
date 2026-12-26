@@ -183,6 +183,10 @@ cd <repo-root>
 
 长稿的 `quality.status=sufficient` 表示分块汇总得到可用结果，`evidence_status=verified` 表示原始材料通过完整性校验。两者都不能证明逐字准确。另看同目录 `quality.review.json` 返回的 `quality.review.needs_review`，`true` 表示仍需复核，`null` 表示复核状态未知。
 
+本机双路稿可从同版对齐文件恢复部分句时。长稿按分块的原音位置换算毫秒，`artifact.chunk_alignments` 按块编号列出用到的时间文件，`raw_path` 中的 `chunks[i]` 对应清单里从 0 开始的第 i 块，`items` 指该块的对齐词。碰到分块重叠区、零时长或证据对不上的句子只保留原稿文字。单稿回读先保留已有可定位版本，包括另一稿的粗分块。查部分句时可用多版入口，按稿分别读取。
+
+有可用位置时仍返回 `status=ok`。看 `lookup_scope.segments_without_usable_timestamps` 判断缺口，多版入口比较 `total_segments` 与 `timed_segments`。时间只供回听，原稿的疑似标记和复核状态照旧，音频覆盖完整不代表每句都能定位。
+
 检索 AI 复听正文时，给 `read_transcript_versions` 加 `include_relistens=True`。在通过原校验的本地整稿旁，将 `.md` 后缀换成 `.relisten.json`（例如 `transcript.relisten.json`）。该 UTF-8 文件只含以下字段，原稿保留不动。
 
 - `schema` 固定为 `zh_asr.relisten.v1`。`source_audio_sha256` 和 `base_transcript_sha256` 分别绑定原音与被复听的整份 Markdown 原始字节。
