@@ -1032,8 +1032,8 @@ def _aligned_sentences(path, digest, chunks, artifact, local=None, *, merge_cros
                 or data["audio_sha256"] != digest or data["text_sha256"] != text_sha256(text)
                 or data["exact_text_coverage"] is not True):
             return
-        if (local and data["items"] == [] and original and not normalize_comparison(original)
-                and all(c.isspace() or unicodedata.category(c).startswith("P") for c in original)):
+        if (local and data["items"] == [] and text and not normalize_comparison(text)
+                and all(c.isspace() or unicodedata.category(c).startswith("P") for c in text)):
             return []
         words, sentences, index, previous = data["words"], [], 0, 0
         limit = round(data["duration_seconds"] * 1000)
