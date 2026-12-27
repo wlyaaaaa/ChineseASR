@@ -18,7 +18,9 @@ from .live_snapshot import refresh_after_change
 from .model_lifecycle import write_json_atomic
 from .process_control import managed_popen_kwargs, terminate_process_tree
 from .result_writer import file_sha256
-from .transcript_readback import _read_batch_record, _selected_local_channel, read_transcript_readback
+from .transcript_readback import (
+    _read_batch_record, _selected_local_channel, read_transcript_readback, read_transcript_versions,
+)
 
 ACCESS_CHECK = Path(r"C:\ProgramData\PCConfig\AuthorityHost\tools\personal_data_access.py")
 API = "http://127.0.0.1:18666"
@@ -193,26 +195,63 @@ def _gpu_wait_reason() -> str:
         return "gpu_broker_unavailable"
 
 
-def _reuse(digest: str, root: Path) -> dict:
-    result = read_transcript_readback(digest, root / "outputs/api/jobs.json", root / "outputs/cloud-jobs")
+def _reusable_result(result: dict, route: str | None, job_id: str | None) -> dict:
     artifact = result.get("artifact", {})
     transcript = artifact.get("transcript", {}).get("path")
     cloud = artifact.get("raw_artifact_role") == "cloud_result"
-    readable = cloud or (isinstance(transcript, str) and Path(transcript).is_file())
-    if readable and (result.get("status") == "ok" or result.get("gap", {}).get("code") == "timestamps_unavailable"):
-        raw = (artifact.get("raw_json") or artifact.get("manifest") or {}).get("path")
-        precise = any(str(part.get("timestamp_granularity", "")).startswith("sentence")
-                      for part in result.get("segments", []))
-        return dict(status="succeeded", route="cloud" if cloud else "local",
-                    job_id=artifact.get("job_id"), out_dir=str(Path(raw).parent) if raw else "",
-                    timestamps="available" if precise else "unavailable", artifact=artifact,
-                    evidence_status=result.get("evidence_status", "unknown"),
-                    reason="reused_existing_transcript", gap=result.get("gap"))
+    source = "cloud" if cloud else "local"
+    if (route and route != source) or (job_id and artifact.get("job_id") != job_id):
+        return {}
+    if not cloud and not (isinstance(transcript, str) and Path(transcript).is_file()):
+        return {}
+    raw = (artifact.get("raw_json") or artifact.get("manifest") or {}).get("path")
+    precise = any(str(part.get("timestamp_granularity", "")).startswith("sentence")
+                  for part in result.get("segments", []))
+    return dict(status="succeeded", route=source,
+                job_id=artifact.get("job_id"), out_dir=str(Path(raw).parent) if raw else "",
+                timestamps="available" if precise else "unavailable", artifact=artifact,
+                evidence_status=result.get("evidence_status", "unknown"),
+                reason="reused_existing_transcript", gap=result.get("gap"))
+
+
+def _reuse(digest: str, root: Path, *, route: str | None = None, job_id: str | None = None) -> dict:
+    snapshot = root / "outputs/api/jobs.json"
+    result = read_transcript_readback(digest, snapshot, root / "outputs/cloud-jobs")
+    if result.get("status") == "ok" or result.get("gap", {}).get("code") == "timestamps_unavailable":
+        if reused := _reusable_result(result, route, job_id):
+            return reused
+        # Locator priority can favor timed raw segments over a complete retained text.
+        # Revalidate whole versions in their own order, never borrow the locator's timing.
+        accepted = [result["artifact"], *result["lookup_scope"].get("alternatives", [])]
+        for version in read_transcript_versions(snapshot, {digest}).get(digest, []):
+            artifact = version["artifact"]
+            if artifact.get("unreviewed") or artifact.get("mode") == "ai-relisten":
+                continue
+            # Text search also exposes drafts rejected by the single-result validation.
+            if not any(all(row.get(key) == artifact.get(key)
+                           for key in ("job_id", "raw_json", "objective_result", "manifest")) for row in accepted):
+                continue
+            if artifact.get("mode") in ("strict", "long-strict") and (
+                    version["evidence_status"] != "verified" or not artifact.get("transcript", {}).get("sha256")):
+                continue
+            if reused := _reusable_result(version, route, job_id):
+                if not version["segments"]:
+                    reused["gap"] = {"code": "timestamps_unavailable"}
+                return reused
     pending = result.get("lookup_scope", {}).get("pending_jobs", [])
+    if route:
+        pending = [job for job in pending if route == "local" and job["job_id"] == job_id]
     if pending:
         return dict(status="running", route="local", local_job_id=pending[0]["job_id"],
                     job_id=pending[0]["job_id"], reason="existing_local_job")
     return {"status": "unavailable", "gap": result.get("gap", {})}
+
+
+def _reuse_job(state: dict, root: Path) -> dict:
+    # Polling an accepted job must not attach another job's artifact to its receipt.
+    job_id = state.get("local_job_id") or state.get("job_id")
+    route = "local" if state.get("local_job_id") else state["route"]
+    return _reuse(state["source_audio_sha256"], root, route=route, job_id=job_id)
 
 
 def _cached_channel(state: dict) -> bool:
@@ -310,7 +349,7 @@ def _completed_local_bundle(state: dict, root: Path) -> dict:
 
 
 def _finished_local_job(state: dict, root: Path) -> dict:
-    reused = _reuse(state["source_audio_sha256"], root)
+    reused = _reuse_job(state, root)
     if reused.get("status") == "succeeded":
         return {**state, **reused, "error": ""}
     recovered = _completed_local_bundle(state, root)
@@ -357,7 +396,7 @@ def _local_status(state: dict, root: Path, *, accepted: dict | None = None) -> d
             return {**state, "status": "failed", "error": reason, "retryable": True}
         return {**state, "status": "waiting_gpu", "error": job.get("message", "gpu_broker_conflict")}
     if status == "succeeded":
-        reused = _reuse(state["source_audio_sha256"], root)
+        reused = _reuse_job(state, root)
         if reused.get("status") == "succeeded":
             state.update(status="succeeded", timestamps=reused["timestamps"],
                          artifact=reused.get("artifact", {}),
@@ -416,7 +455,7 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
                          out_dir=str(root / "outputs/cloud-jobs"), result_path=cloud.get("result_path"),
                          reason="cloud_transcription_completed")
             write_json_atomic(path, state)
-            reused = _reuse(state["source_audio_sha256"], root)
+            reused = _reuse_job(state, root)
             if reused.get("status") == "succeeded":
                 state.update(status="succeeded", timestamps=reused["timestamps"],
                              artifact=reused.get("artifact", {}), error="")
@@ -520,7 +559,10 @@ def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> 
         if state["status"] == "succeeded" or state.get("cloud_completed") or state.get("transcript_completed"):
             # A completed cloud transcript with a readback gap is rechecked,
             # never uploaded again or recognized a second time just for timing.
-            reused = _reuse(digest, root)
+            if state.get("local_job_id") or state.get("cloud_completed"):
+                reused = _reuse_job(state, root)
+            else:
+                reused = _reuse(digest, root)
             if reused.get("status") == "succeeded":
                 state.update(reused, error="")
             else:
