@@ -200,7 +200,7 @@ def _reuse(digest: str, root: Path) -> dict:
     cloud = artifact.get("raw_artifact_role") == "cloud_result"
     readable = cloud or (isinstance(transcript, str) and Path(transcript).is_file())
     if readable and (result.get("status") == "ok" or result.get("gap", {}).get("code") == "timestamps_unavailable"):
-        raw = artifact.get("raw_json", {}).get("path")
+        raw = (artifact.get("raw_json") or artifact.get("manifest") or {}).get("path")
         precise = any(str(part.get("timestamp_granularity", "")).startswith("sentence")
                       for part in result.get("segments", []))
         return dict(status="succeeded", route="cloud" if cloud else "local",
@@ -250,10 +250,11 @@ def _saved_success(state: dict) -> bool:
 
 def _completed_local_bundle(state: dict, root: Path) -> dict:
     """Recover a fully written local bundle even if API terminal persistence was interrupted."""
-    from .transcript_readback import _inspect_candidate, _read_long_transcript
+    from .transcript_readback import _inspect_candidate, _long_text
     try:
+        job_id = state.get("local_job_id") or state.get("job_id")
         record = next(row for row in _read(root / "outputs/api/jobs.json").get("jobs", [])
-                      if row.get("job_id") == state.get("local_job_id"))
+                      if row.get("job_id") == job_id)
         request = record["request"]
         if request.get("audio_sha256") != state["source_audio_sha256"] or request.get("channel_index") is not None:
             return {}
@@ -262,23 +263,16 @@ def _completed_local_bundle(state: dict, root: Path) -> dict:
         if not directory.is_relative_to((root / "outputs/api").resolve()):
             return {}
         if mode == "long-strict":
-            manifest_path = directory / "manifest.json"
             objective = directory / "objective-result.json"
-            if not (manifest_path.is_file() and objective.is_file()):
-                return {}
-            manifest = json.loads(manifest_path.read_text("utf-8"))
-            transcript_raw = manifest.get("transcript_path")
-            transcript = Path(transcript_raw) if isinstance(transcript_raw, str) and transcript_raw else None
-            if transcript is None or not transcript.is_file():
-                return {}
-            long_job = {**record, "outputs": {"manifest": str(manifest_path),
-                        "transcript": str(transcript), "objective_result": str(objective)}}
-            candidate = _read_long_transcript(long_job, state["source_audio_sha256"], objective)
+            # The writer stores transcript.md beside the manifest. Verify each section
+            # against the matching chunk receipt even if the API never published outputs.
+            candidate = _long_text(objective, _read(objective), state["source_audio_sha256"], record, search=False)
             if candidate is None:
                 return {}
             return dict(status="succeeded", route="local", job_id=record["job_id"], out_dir=str(directory),
                         artifact=candidate["artifact"], evidence_status=candidate["evidence_status"],
-                        timestamps="unavailable", reason="reused_interrupted_local_bundle", error="")
+                        timestamps="available" if candidate["timed_segments"] else "unavailable",
+                        reason="reused_interrupted_local_bundle", error="")
         stem = Path(request["audio"]).stem
         if mode == "quick":
             engine = request.get("resolved_engine") or request.get("engine")
@@ -311,21 +305,25 @@ def _completed_local_bundle(state: dict, root: Path) -> dict:
                     artifact=artifact, evidence_status=candidate["evidence_status"],
                     timestamps="available" if candidate["timed_segments"] else "unavailable",
                     reason="reused_interrupted_local_bundle", error="")
-    except (OSError, ValueError, TypeError, KeyError, StopIteration):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, StopIteration):
         return {}
 
 
-def _local_status(state: dict, root: Path, *, accepted: dict | None = None) -> dict:
+def _finished_local_job(state: dict, root: Path) -> dict:
     reused = _reuse(state["source_audio_sha256"], root)
     if reused.get("status") == "succeeded":
         return {**state, **reused, "error": ""}
     recovered = _completed_local_bundle(state, root)
-    if recovered:
-        return {**state, **recovered}
+    return {**state, **recovered} if recovered else {}
+
+
+def _local_status(state: dict, root: Path, *, accepted: dict | None = None) -> dict:
+    if finished := _finished_local_job(state, root):
+        return finished
     try:
         job = accepted or _http(API + "/jobs/" + state["local_job_id"])["job"]
     except (OSError, ValueError, KeyError):
-        state.pop("local_job_id", None)
+        state["job_id"] = state.pop("local_job_id")
         return {**state, "status": "queued", "route": "local", "cloud_attempted": True,
                 "reason": "local_api_recovering", "error": "local_status_unavailable", "recover_local": True}
     request = job.get("request") or {}
@@ -388,6 +386,10 @@ def _submitted_job(root: Path, digest: str, started: float) -> dict | None:
 
 
 def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
+    # A timed-out status query can leave the old worker finishing while we start.
+    if state.get("route") == "local" and state.get("job_id"):
+        if finished := _finished_local_job(state, root):
+            return finished
     if not state.get("cloud_attempted") or state.get("cloud_resume_pending"):
         # Persist before sending: even an interrupted worker must not upload again.
         resuming = state.pop("cloud_resume_pending", False)
@@ -442,8 +444,10 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
         return {**state, "status": "failed", "error": wait_reason, "retryable": True}
     if wait_reason:
         return {**state, "status": "waiting_gpu", "error": wait_reason}
-    submitted_at = time.time()
     state.pop("local_entry_error", None)
+    # A worker can exit after the API has accepted the job but before we save its ID.
+    state.update(status="running", local_submitted_at=time.time())
+    write_json_atomic(path, state)
     try:
         local = _json_process(["pwsh", "-NoProfile", "-NonInteractive", "-File",
             str(root / "scripts/asr-smart.ps1"), "-Audio", str(audio), "-Mode", "strict",
@@ -452,6 +456,7 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
         local = {"error": f"local_entry_exit_{exc.returncode}"}
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         local = {"error": "local_entry_" + type(exc).__name__}
+    submitted_at = state.pop("local_submitted_at")
     if not isinstance(local, dict):
         local = {}
     if local.get("reason") == "no_interactive_session":
@@ -505,6 +510,11 @@ def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> 
                     "completed_chunks": progress.get("completed_chunks", 0)}
         if state["status"] == "succeeded" and channel_only is False and _saved_success(state):
             return state
+        if submitted_at := state.pop("local_submitted_at", None):
+            accepted = _submitted_job(root, digest, submitted_at)
+            if accepted:
+                state.update(local_job_id=accepted["job_id"], job_id=accepted["job_id"],
+                             local_started_at=accepted["created_at"])
         state.pop("retryable", None)
         was_successful = state["status"] == "succeeded"
         if state["status"] == "succeeded" or state.get("cloud_completed") or state.get("transcript_completed"):

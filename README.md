@@ -120,7 +120,9 @@ strict 模式即使一路模型失败，也会保留可用输出并生成审计�
 
 首次调用隐藏启动一个一次性文件 worker，立即返回 JSON；随后用同一命令查询。状态为 `queued`、`running`、`waiting_gpu`、`succeeded` 或 `failed`，同时返回 `route=cloud|local`、`reason`、`error`、`timestamps=available|unavailable`，已有任务还带 `job_id`、`out_dir` 和结果路径。按时间或事件自行启动的后台任务携带 `AGENTS_BACKGROUND_AUTOMATION=1`，入口与 worker 不查资料锁，锁定、到期或未知都照常运行；Windows 脱离式 worker 只接收本次来源标记，不修改系统或共享进程环境。对话及对话派出的任务仍先检查个人资料期，锁住时返回 `queued/reason=personal_access_required`，下次调用再补，不自动解锁。
 
-Windows 的一次性 worker 由固定脚本经 WMI 隐藏启动，脱离提交方计划任务的进程组；不会新建计划任务或常驻调度器。本地 API 消失时先查已完成稿件，再由下一次查询安排原入口恢复，返回 `queued/reason=local_api_recovering`，不会永久等待旧作业编号。旧本地作业超过一小时会取消并标记可重试失败，不挡住其他录音。
+Windows 的一次性 worker 由固定脚本经 WMI 隐藏启动，脱离提交方计划任务的进程组，不会新建计划任务或常驻调度器。本地 API 消失时先查已完成稿件，再由下一次查询安排原入口恢复，返回 `queued/reason=local_api_recovering`。旧本地作业超过一小时会取消并标记可重试失败，不挡住其他录音。
+
+若提交进程在本机接单后、保存作业号前中断，下次查询会按提交时间和原音哈希找回本次唯一匹配的作业。恢复进程再次提交前也会查原稿。即便服务收尾报错，长录音仍可按整段覆盖、分块回执和对应正文核验后复用。缺段或残稿沿原入口续跑，分块复用条件见[长音频与断点续跑](#长音频与断点续跑)。
 
 本地显卡确实被占用时返回 `waiting_gpu`。协调服务不可用、无法核验申请进程或释放资源失败时，文件任务返回 `failed`，保留具体原因，下次仍可从本地重试。服务的作业记录用 `gpu_broker_reason` 保存协调方返回的原因。
 
