@@ -579,11 +579,18 @@ def _strict_timing(root, row, obj):
         review = json.loads((root / "quality.review.json").read_bytes())
         row["quality"]["review"] = {k: review[k] for k in ("status", "needs_review") if k in review}
         ref = {}
-        parts = _aligned_sentences(root / "quality/single.alignment.json", obj["audio"]["analysis_sha256"],
-            [{"text": text}], ref, (obj["analysis"]["duration_ms"], review["alignment_model"]))
-        segments = [p for p in parts or () if p["start_ms"] < p["end_ms"]]
-        if parts and len(segments) != len(parts):
-            if row["segments"] or row["evidence_status"] != "verified" or review.get("status") != "completed":
+        path = root / "quality/single.alignment.json"
+        digest = obj["audio"]["analysis_sha256"]
+        local = (obj["analysis"]["duration_ms"], review["alignment_model"])
+        recover = (not row["segments"] and row["evidence_status"] == "verified"
+                   and review.get("status") == "completed")
+        parts = _aligned_sentences(path, digest, [{"text": text}], ref, local)
+        if parts is None and recover:
+            # As for long clips, a word spanning punctuation has only one replay interval.
+            # Use the original here so merged parts retain their audit labels.
+            parts = _aligned_sentences(path, digest, [{"text": row["text"]}], ref, local, merge_crossing_words=True)
+        elif parts and any(p["start_ms"] >= p["end_ms"] for p in parts):
+            if not recover:
                 return
             # Preserve the old fully timed projection. Restore audit labels on new partial matches only.
             original = _sentence_parts(row["text"])
@@ -591,10 +598,12 @@ def _strict_timing(root, row, obj):
                 return
             for part, raw in zip(parts, original, strict=True):
                 part["text"] = raw
+        segments = [p for p in parts or () if p["start_ms"] < p["end_ms"]]
+        if parts:
             row["total_segments"] = len(parts)
         if segments:
             row["artifact"].update(ref)
-            row.update(segments=segments, total_segments=len(parts), timed_segments=len(segments))
+            row.update(segments=segments, timed_segments=len(segments))
     except _INVALID_RECORD:
         pass
 
