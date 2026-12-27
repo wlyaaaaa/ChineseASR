@@ -123,11 +123,16 @@ class ServiceCloudReviewTests(unittest.TestCase):
             if fault == "write":
                 # A real filesystem error, not a mocked writer exception.
                 (job.out_dir / "cloud.review.json").mkdir()
-            elif fault == "missing_audio":
-                audio.rename(root / "moved.wav")
             return ProcessResult(returncode=0)
 
-        service = TranscriptionService(root=root, process_runner=local_runner,
+        class HandoffService(TranscriptionService):
+            def _mark_cloud_review_if_eligible(self, job):
+                # Move the source only after local transcription has verified it.
+                if fault == "missing_audio":
+                    audio.rename(root / "moved.wav")
+                super()._mark_cloud_review_if_eligible(job)
+
+        service = HandoffService(root=root, process_runner=local_runner,
             gpu_process_detector=lambda: [], autostart=False)
         service._cloud_review_marker_enabled = True
         request = JobRequest.from_payload({"audio": str(audio),
@@ -173,7 +178,13 @@ class ServiceCloudReviewTests(unittest.TestCase):
                 self.assertEqual(failure, snapshot["jobs"][0]["cloud_review"])
                 restored = TranscriptionService(root=root, process_runner=lambda _: None,
                     gpu_process_detector=lambda: [], autostart=False)
-                self.assertEqual(failure, restored.get_job(job.job_id).to_dict()["cloud_review"])
+                recovered = restored.get_job(job.job_id).to_dict()
+                self.assertEqual("succeeded", recovered["status"])
+                self.assertEqual("finished", recovered["stage"])
+                self.assertEqual(0, recovered["returncode"])
+                self.assertEqual("保留本地稿", Path(recovered["outputs"]["final"]).read_text(
+                    encoding="utf-8"))
+                self.assertEqual(failure, recovered["cloud_review"])
                 self.assertFalse(restored.run_next_job())
 
     def test_reused_long_output_cannot_hide_a_new_failure_behind_an_old_sidecar(self):
