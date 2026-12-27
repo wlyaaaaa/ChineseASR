@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -526,7 +527,7 @@ def _long_timing(root, row, manifest, obj, texts):
             if (child["objective_outcome"] == "speech_transcribed" and child["audio"]["raw_sha256"]
                     and Path(outputs.get("alignment_json") or "") == path):
                 parts = _aligned_sentences(path, child["audio"]["raw_sha256"], [{"text": text}], ref,
-                                           (end - start, model))
+                                           (end - start, model), merge_crossing_words=True)
             if not parts:
                 total += max(1, len(_sentence_parts(text)))
                 continue
@@ -1012,8 +1013,8 @@ def _sentence_parts(text):
     return re.findall(r"[^，。！？；\n]+[，。！？；\n]*", text)
 
 
-def _aligned_sentences(path, digest, chunks, artifact, local=None):
-    """Accept timing bound to this exact text and audio."""
+def _aligned_sentences(path, digest, chunks, artifact, local=None, *, merge_crossing_words=False):
+    """Return bound times, [] for verified punctuation-only local clips, or None on failure."""
     try:
         raw = path.read_bytes()
         data = json.loads(raw)
@@ -1031,9 +1032,14 @@ def _aligned_sentences(path, digest, chunks, artifact, local=None):
                 or data["audio_sha256"] != digest or data["text_sha256"] != text_sha256(text)
                 or data["exact_text_coverage"] is not True):
             return
+        if (local and data["items"] == [] and original and not normalize_comparison(original)
+                and all(c.isspace() or unicodedata.category(c).startswith("P") for c in original)):
+            return []
         words, sentences, index, previous = data["words"], [], 0, 0
         limit = round(data["duration_seconds"] * 1000)
-        for part in _sentence_parts(original):
+        parts = iter(_sentence_parts(original))
+        merged = False
+        for part in parts:
             target, matched, first = normalize_comparison(strip_audit_markers(part) if local else part), "", index
             while len(matched) < len(target):
                 word = words[index]
@@ -1042,6 +1048,15 @@ def _aligned_sentences(path, digest, chunks, artifact, local=None):
                     return
                 matched += normalize_comparison(word["word"])
                 previous, index = min(end, limit), index + 1
+                # A word has no internal timestamp. Keep the next real sentence/word boundary.
+                while local and merge_crossing_words and len(matched) > len(target):
+                    following = next(parts, "")
+                    extension = normalize_comparison(strip_audit_markers(following))
+                    if not extension or not matched.startswith(target):
+                        return
+                    part += following
+                    target += extension
+                    merged = True
             if matched != target or first == index:
                 return
             start = round(words[first]["start"] * 1000)
@@ -1051,6 +1066,8 @@ def _aligned_sentences(path, digest, chunks, artifact, local=None):
             sentences.append(dict(text=part, start_ms=start, end_ms=previous, speaker=None,
                                   timestamp_granularity="sentence", raw_path=f"$.{'items' if local else 'words'}[{first}:{index}]"))
         if index == len(words) and sentences:
+            if merged and normalize_comparison("".join(w["word"] for w in words)) != normalize_comparison(text):
+                return
             artifact["alignment"] = dict(path=str(path), sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
             return sentences
     except (OSError, ValueError, TypeError, IndexError, KeyError, OverflowError):

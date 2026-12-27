@@ -11,6 +11,35 @@ from zh_asr.transcript_readback import read_transcript_readback
 
 
 class TranscriptReadbackTests(unittest.TestCase):
+    def test_local_alignment_keeps_only_boundaries_between_words(self):
+        from zh_asr.transcript_readback import _aligned_sentences, text_sha256
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path, digest = Path(tmp) / "clip.alignment.json", "a" * 64
+
+            def read(text, tokens, merge=True, **changes):
+                items = [dict(text=w, start_ms=i * 100, end_ms=i * 100 + 80) for i, w in enumerate(tokens)]
+                data = dict(schema="zh_asr.forced_alignment.v1", status="succeeded", audio_sha256=digest,
+                            text=text, text_sha256=text_sha256(text), exact_text_coverage=True,
+                            duration_ms=800, model_identity="model", items=items)
+                data.update(changes)
+                path.write_text(json.dumps(data), encoding="utf-8")
+                return _aligned_sentences(path, digest, [{"text": text}], {}, (800, "model"),
+                                          merge_crossing_words=merge)
+
+            text, words = "甲。乙丙，丁！戊己。庚。", ["甲", "乙", "丙丁戊", "己", "庚"]
+            self.assertEqual([(s["text"], s["start_ms"], s["end_ms"], s["raw_path"]) for s in read(text, words)],
+                             [("甲。", 0, 80, "$.items[0:1]"), ("乙丙，丁！戊己。", 100, 380, "$.items[1:4]"),
+                              ("庚。", 400, 480, "$.items[4:5]")])
+            self.assertIsNone(read(text, words, merge=False))
+            self.assertIsNone(read(text, ["甲", "乙", "丙错戊", "己", "庚"]))
+            self.assertIsNone(read("甲，乙丙。", [], items=[dict(text="甲乙", start_ms=20, end_ms=50),
+                                                          dict(text="丙", start_ms=40, end_ms=60)]))
+            self.assertEqual(read("。 ！？", []), [])
+            self.assertIsNone(read("。", [], audio_sha256="b" * 64))
+            self.assertIsNone(read("。", [], items={}))
+            self.assertIsNone(read("甲。", []))
+
     def _write_bundle(
         self,
         root: Path,
