@@ -24,10 +24,10 @@ def pipeline():
 class CloudPrivacyGateTests(unittest.TestCase):
     def test_background_worker_ignores_locked_or_unknown_state(self):
         for state in ("locked", "unknown"):
-            with mock.patch.dict(file_job.os.environ, {"AGENTS_BACKGROUND_AUTOMATION": ""}), mock.patch.object(file_job, "_json_process", return_value={"status": "blocked", "data_state": state}) as check, mock.patch.object(file_job, "file_job", side_effect=lambda *a, **k: self.assertTrue(file_job._access_open())) as worker, mock.patch("sys.argv", ["worker", "synthetic.wav", "--background-automation"]), mock.patch.object(file_job.sys, "path", file_job.sys.path[:]):
+            with mock.patch.dict(file_job.os.environ, {"AGENTS_BACKGROUND_AUTOMATION": ""}), mock.patch.object(file_job, "_json_process", return_value={"status": "blocked", "data_state": state}) as check, mock.patch.object(file_job, "file_job", side_effect=lambda *a, **k: self.assertTrue(file_job._access_open())) as worker, mock.patch("sys.argv", ["worker", "synthetic.wav", "a" * 64, "--background-automation"]), mock.patch.object(file_job.sys, "path", file_job.sys.path[:]):
                 runpy.run_path(str(ROOT / "scripts/asr-file-job-worker.py"), run_name="__main__")
             check.assert_not_called()
-            worker.assert_called_once_with(Path("synthetic.wav"), worker=True, root=ROOT)
+            worker.assert_called_once_with(Path("synthetic.wav"), worker=True, root=ROOT, expected_digest="a" * 64)
 
     def test_unconfirmed_access_never_reaches_audio_preparation(self):
         entry = pipeline()

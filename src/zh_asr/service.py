@@ -62,6 +62,7 @@ OBSERVER_STAGES = {
     "gpu_broker_lost",
     "persistence_degraded",
     "service_restarted",
+    "source_audio_changed",
     "canceled",
 }
 
@@ -102,6 +103,22 @@ class PersistenceNotReadyError(RuntimeError):
 CALLER_BINDING_ENV = "ZH_ASR_CALLER_BINDING_JSON"
 
 
+class SourceAudioChanged(ValueError):
+    def __init__(self):
+        super().__init__("source_audio_changed: 原音已变化或无法核对，请确认文件后重新提交。")
+
+
+def _audio_stamp(audio: Path):
+    try:
+        if os.name == "nt":
+            from .dictation_cache import _fingerprint
+            return _fingerprint(audio, "")
+        info = audio.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    except OSError as exc:
+        raise SourceAudioChanged() from exc
+
+
 @dataclass(frozen=True)
 class JobRequest:
     audio: Path
@@ -127,6 +144,8 @@ class JobRequest:
     profile: str | None = None
     channel_index: int | None = None
     important: bool = False
+    # Only live jobs execute. Restarted services never rerun interrupted work.
+    audio_stamp: bytes | tuple | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_payload(cls, payload: dict, root: Path, default_out_root: Path | None = None) -> "JobRequest":
@@ -175,6 +194,7 @@ class JobRequest:
             secondary_engine=secondary_engine,
             profile=profile,
         )
+        stamp = _audio_stamp(audio)
         if mode == "strict":
             from .config import load_model_config
             from .file_entry import needs_long_route
@@ -184,6 +204,9 @@ class JobRequest:
             except (OSError, ValueError, RuntimeError, EOFError):
                 # Invalid media is classified by the existing worker, not this probe.
                 pass
+        digest = _sha256_path(audio)
+        if stamp != _audio_stamp(audio) or payload.get("expected_audio_sha256", digest) != digest:
+            raise SourceAudioChanged()
         return cls(
             audio=audio,
             mode=mode,
@@ -204,7 +227,8 @@ class JobRequest:
             resolved_primary_engine=resolved_primary_engine,
             resolved_secondary_engine=resolved_secondary_engine,
             model_config_sha256=model_config_sha256,
-            audio_sha256=_sha256_path(audio),
+            audio_sha256=digest,
+            audio_stamp=stamp,
             runtime_code_sha256=_current_runtime_code_sha256(),
             profile=profile,
             channel_index=channel_index,
@@ -1019,6 +1043,8 @@ class TranscriptionService:
             with lease:
                 job.gpu_broker_token = str(getattr(lease, "token", "") or "")
                 try:
+                    if _audio_stamp(job.request.audio) != job.request.audio_stamp:
+                        raise SourceAudioChanged()
                     result = self._process_runner(job)
                     complete_worker = getattr(lease, "complete_worker", None)
                     if not job.gpu_broker_loss_error and callable(complete_worker):
@@ -1028,6 +1054,8 @@ class TranscriptionService:
                         raise_if_lost()
                 finally:
                     job.gpu_broker_token = ""
+            if _audio_stamp(job.request.audio) != job.request.audio_stamp:
+                raise SourceAudioChanged()
             with self._lock:
                 if job.status == "canceled":
                     return
@@ -1044,7 +1072,7 @@ class TranscriptionService:
                 (
                     job.objective_outcome,
                     job.objective_execution_status,
-                ) = _objective_from_job_outputs(job.outputs, job.request.mode)
+                ) = _objective_from_job_outputs(job.outputs, job.request.mode, job.request.audio_sha256)
                 job.status = "succeeded" if result.returncode == 0 else "failed"
                 if result.returncode == 0:
                     (
@@ -1110,6 +1138,9 @@ class TranscriptionService:
                         f"{type(exc).__name__}: {exc}",
                     )
                     job.stage = "failed"
+                    if isinstance(exc, SourceAudioChanged):
+                        job.stage = "source_audio_changed"
+                        job.outputs = {}
                     job.message = f"{type(exc).__name__}: {exc}"
                     if result is not None and result.returncode != 0 and not job.gpu_broker_loss_error:
                         job.message = f"{_command_failure_message(result)}; {job.message}"
@@ -1452,10 +1483,15 @@ def _evidence_from_job_outputs(job: Job) -> tuple[str, list[dict[str, str]]]:
 def _objective_from_job_outputs(
     outputs: Mapping[str, str],
     mode: str,
+    expected_digest: str = "",
 ) -> tuple[str, str]:
     payload = load_objective_result(outputs.get("objective_result"))
     if not isinstance(payload, dict):
         return "indeterminate", "failed"
+    for key, field_name in (("audio", "raw_sha256"), ("idempotency_basis", "source_audio_sha256")):
+        binding = payload.get(key)
+        if expected_digest and isinstance(binding, dict) and binding.get(field_name) not in (None, expected_digest):
+            raise SourceAudioChanged()
     raw_refs = []
     for key in ("raw_json", "primary_raw_json", "secondary_raw_json"):
         value = outputs.get(key)

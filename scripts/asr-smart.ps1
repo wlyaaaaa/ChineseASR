@@ -22,7 +22,8 @@
   [int]$OverlapSec = 1,
   [switch]$AllowGpuConflicts,
   [switch]$Force,
-  [switch]$Json
+  [switch]$Json,
+  [string]$ExpectedAudioSha256 = ''
 )
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -152,6 +153,7 @@ $Payload = [ordered]@{
   force = [bool]$Force
   allow_gpu_conflicts = [bool]$AllowGpuConflicts
 }
+if ($ExpectedAudioSha256) { $Payload.expected_audio_sha256 = $ExpectedAudioSha256 }
 if ($Engine) {
   $Payload.engine = $Engine
 }
@@ -186,6 +188,10 @@ try {
   if (-not $Json) { throw }
   $Cause = $_.Exception.GetType().Name
   if ($_.Exception.Response.StatusCode) { $Cause = "http_$([int]$_.Exception.Response.StatusCode)" }
+  if ($_.ErrorDetails.Message -match 'source_audio_changed') {
+    @{status='failed'; error='source_audio_changed'} | ConvertTo-Json
+    exit 1
+  }
   @{status='failed'; error="local_submit_$Cause"} | ConvertTo-Json
   exit 1
 }

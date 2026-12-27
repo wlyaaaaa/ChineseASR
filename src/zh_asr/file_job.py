@@ -71,8 +71,8 @@ def _cloud_budget(audio: Path) -> int:
     return int(min(6 * 3600, max(600, 2 * duration + 300)))
 
 
-def _spawn_worker(audio: Path, root: Path) -> int:
-    arguments = [sys.executable, "-B", str(root / "scripts/asr-file-job-worker.py"), str(audio)]
+def _spawn_worker(audio: Path, root: Path, digest: str) -> int:
+    arguments = [sys.executable, "-B", str(root / "scripts/asr-file-job-worker.py"), str(audio), digest]
     if is_background_automation():
         arguments.append("--background-automation")
     if os.name != "nt":
@@ -100,7 +100,8 @@ if ($r.ReturnValue -ne 0) { throw 'file_worker_start_failed' }
 
 def _schedule_worker(state: dict, audio: Path, root: Path) -> dict:
     try:
-        state.update(worker_pid=_spawn_worker(audio, root), worker_started_at=time.time())
+        pid = _spawn_worker(audio, root, state["source_audio_sha256"])
+        state.update(worker_pid=pid, worker_started_at=time.time())
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
         state.update(status="failed", error="worker_start_" + type(exc).__name__, retryable=True)
     return state
@@ -295,6 +296,8 @@ def _completed_local_bundle(state: dict, root: Path) -> dict:
         record = next(row for row in _read(root / "outputs/api/jobs.json").get("jobs", [])
                       if row.get("job_id") == job_id)
         request = record["request"]
+        if record.get("stage") == "source_audio_changed":
+            return {}
         if request.get("audio_sha256") != state["source_audio_sha256"] or request.get("channel_index") is not None:
             return {}
         mode = request.get("mode")
@@ -409,6 +412,8 @@ def _local_status(state: dict, root: Path, *, accepted: dict | None = None) -> d
                      error=job.get("message", "") if status in {"failed", "canceled"} else "")
         if state["status"] == "failed":
             state.pop("local_job_id", None)
+            if job.get("stage") == "source_audio_changed":
+                state["retryable"] = True
     return state
 
 
@@ -490,6 +495,7 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
     try:
         local = _json_process(["pwsh", "-NoProfile", "-NonInteractive", "-File",
             str(root / "scripts/asr-smart.ps1"), "-Audio", str(audio), "-Mode", "strict",
+            "-ExpectedAudioSha256", state["source_audio_sha256"],
             "-WaitSec", "0", "-StartupTimeoutSec", "120", "-Json"], root, 210)
     except subprocess.CalledProcessError as exc:
         local = {"error": f"local_entry_exit_{exc.returncode}"}
@@ -500,7 +506,7 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
         local = {}
     if local.get("reason") == "no_interactive_session":
         return {**state, "status": "queued", "reason": "no_interactive_session", "error": ""}
-    if local.get("error") == "local_api_start_failed":
+    if local.get("error") in ("local_api_start_failed", "source_audio_changed"):
         return {**state, "status": "failed", "error": local["error"], "retryable": True}
     accepted = None
     if not local.get("job_id") or not local.get("status"):
@@ -516,7 +522,7 @@ def _work(audio: Path, state: dict, root: Path, path: Path) -> dict:
     return _local_status(state, root, accepted=accepted)
 
 
-def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> dict:
+def file_job(audio: Path, *, worker: bool = False, root: Path | None = None, expected_digest: str = "") -> dict:
     """Only an original path is public input; repeated calls poll or reuse it."""
     root = root or project_root()
     base = dict(schema="zh_asr.file-job.v1", status="queued", route="cloud",
@@ -525,7 +531,7 @@ def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> 
         return {**base, "reason": "personal_access_required"}
     audio = audio.expanduser().resolve()
     try:
-        digest = file_sha256(audio)
+        digest = expected_digest or file_sha256(audio)
     except OSError as exc:
         return {**base, "status": "failed", "error": "audio_" + type(exc).__name__}
     path = root / "outputs/api/file-jobs" / (digest + ".json")
@@ -569,6 +575,15 @@ def file_job(audio: Path, *, worker: bool = False, root: Path | None = None) -> 
                 state.update(status="failed", transcript_completed=True,
                              error="transcript_readback_gap", gap=reused.get("gap", {}))
         elif worker and not state.get("local_job_id"):
+            # Check under the original job's claim. Never open the replacement's state.
+            try:
+                changed = expected_digest and file_sha256(audio) != expected_digest
+            except OSError:
+                changed = True
+            if changed:
+                state.update(status="failed", error="source_audio_changed", retryable=True)
+                write_json_atomic(path, state)
+                return state
             try:
                 state = _work(audio, state, root, path)
             except Exception as exc:

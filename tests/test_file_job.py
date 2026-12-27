@@ -75,7 +75,7 @@ class FileJobTests(unittest.TestCase):
         self.assertEqual(jobs.file_job(self.audio, root=self.root)["status"], "queued")
         self.assertEqual(jobs.file_job(self.audio, root=self.root)["status"], "queued")
         self.spawn.assert_called_once()
-        self.spawn.assert_called_once_with(self.audio.resolve(), self.root)
+        self.spawn.assert_called_once_with(self.audio.resolve(), self.root, self.digest)
         self.process.assert_not_called()
         self.refresh.assert_not_called()
 
@@ -380,14 +380,15 @@ class FileJobTests(unittest.TestCase):
         self.spawn.assert_called_once()
 
     @unittest.skipUnless(jobs.os.name == "nt", "Windows detached startup")
-    def test_detached_worker_uses_fixed_script_via_wmi_and_only_audio_argument(self):
+    def test_detached_worker_uses_fixed_script_via_wmi_with_original_audio_digest(self):
         for background in ("", "1"):
             with mock.patch.dict(jobs.os.environ, {"AGENTS_BACKGROUND_AUTOMATION": background}), mock.patch.object(jobs.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b'{"pid":4321}')) as run:
-                self.assertEqual(REAL_SPAWN(self.audio, self.root), 4321)
+                self.assertEqual(REAL_SPAWN(self.audio, self.root, self.digest), 4321)
             payload = json.loads(run.call_args.kwargs["input"])
             self.assertEqual(payload["cwd"], str(self.root))
             self.assertIn("asr-file-job-worker.py", payload["command"])
             self.assertIn(str(self.audio), payload["command"])
+            self.assertIn(self.digest, payload["command"])
             self.assertIn("Win32_Process", run.call_args.args[0][-1])
             self.assertNotIn("ProcessStartupInformation", run.call_args.args[0][-1])
             self.assertIn("pythonw.exe", payload["command"])
