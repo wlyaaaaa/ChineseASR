@@ -39,6 +39,7 @@ _WM_SYSKEYDOWN = 0x0104
 _WM_SYSKEYUP = 0x0105
 _WM_TIMER = 0x0113
 _WM_QUIT = 0x0012
+_WM_DESKTOP_KEYS_ESCAPE = 0x8000 + 0x249
 _VK_ESCAPE = 0x1B
 _VK_H = 0x48
 _VK_SHIFT = 0x10
@@ -303,6 +304,7 @@ class _Platform(Protocol):
     def post_thread_quit(self, thread_id: int) -> bool: ...
     def shortcut_keys_down(self) -> bool: ...
     def get_foreground_window(self) -> int: ...
+    def route_desktop_escape(self) -> bool: ...
     def get_root_window(self, hwnd: int) -> int: ...
     def get_window_process_id(self, hwnd: int) -> int: ...
     def current_process_id(self) -> int: ...
@@ -354,6 +356,14 @@ class _WinApi:
         self.user32.PostThreadMessageW.restype = _BOOL
         self.user32.GetForegroundWindow.argtypes = []
         self.user32.GetForegroundWindow.restype = _HWND
+        self.user32.GetPropW.argtypes = [_HWND, wintypes.LPCWSTR]
+        self.user32.GetPropW.restype = _HANDLE
+        self.user32.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+        self.user32.GetCursorPos.restype = _BOOL
+        self.user32.WindowFromPoint.argtypes = [_POINT]
+        self.user32.WindowFromPoint.restype = _HWND
+        self.user32.PostMessageW.argtypes = [_HWND, wintypes.UINT, _WPARAM, _LPARAM]
+        self.user32.PostMessageW.restype = _BOOL
         self.user32.GetAncestor.argtypes = [_HWND, wintypes.UINT]
         self.user32.GetAncestor.restype = _HWND
         self.user32.GetWindowThreadProcessId.argtypes = [_HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -498,6 +508,23 @@ class _WinApi:
 
     def get_foreground_window(self) -> int:
         return _handle_value(self.user32.GetForegroundWindow())
+
+    def route_desktop_escape(self) -> bool:
+        """Prefer the foreground shortcut card, then the preview under the pointer."""
+        prop = "DesktopKeys.EscTarget"
+        hwnd = self.get_foreground_window()
+        kind = 1
+        if not hwnd or self.user32.GetPropW(hwnd, prop) != kind:
+            point = _POINT()
+            if not self.user32.GetCursorPos(ctypes.byref(point)):
+                return False
+            hwnd = self.user32.WindowFromPoint(point)
+            kind = 2
+            if not hwnd or self.user32.GetPropW(hwnd, prop) != kind:
+                return False
+        # A failed post (e.g. the window just closed) must never discard speech.
+        self.user32.PostMessageW(hwnd, _WM_DESKTOP_KEYS_ESCAPE, kind, 0)
+        return True
 
     def get_root_window(self, hwnd: int) -> int:
         if not hwnd:
@@ -1790,14 +1817,16 @@ class WindowsHost:
                     self._events.put("toggle")
                     return True
 
-            if event.vk_code == _VK_ESCAPE and self._busy:
-                if down:
-                    if not self._suppress_escape:
-                        self._suppress_escape = True
+            if event.vk_code == _VK_ESCAPE:
+                if self._suppress_escape:
+                    if up:
+                        self._suppress_escape = False
+                    return down or up
+                if down and self._busy:
+                    self._suppress_escape = True
+                    route = getattr(self._api, "route_desktop_escape", None)
+                    if not route or not route():
                         self._events.put("cancel")
-                    return True
-                if up and self._suppress_escape:
-                    self._suppress_escape = False
                     return True
         return False
 
