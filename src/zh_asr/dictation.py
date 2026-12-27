@@ -465,7 +465,11 @@ class DictationController:
                             int(getattr(recording.stream, "_zh_asr_input_sample_rate", recording.settings.sample_rate))
                         )
                     self._cancel_microphone_open_timeout(recording)
-                    if recording.stopped.is_set() or recording.cancelled.is_set() or self.quit_event.is_set():
+                    # Stream callbacks can precede open_microphone's return. Wait for
+                    # stop() to finish queuing the tail before treating a pause as empty.
+                    with recording.audio_lock:
+                        paused_empty = recording.stopped.is_set() and not recording.submitted_chunks
+                    if paused_empty or recording.cancelled.is_set() or self.quit_event.is_set():
                         LOG.warning("microphone open returned after recording was stopped; closing without submission")
                         self._close_capture(recording)
                         continue
@@ -686,7 +690,10 @@ class DictationController:
                                        "语音模型加载失败，点击麦克风可重试")
                 finally:
                     if not recording.stopped.is_set():
-                        self.host.post_to_ui(lambda: self.stop(cancel=True))
+                        def stop_failed_session(r=recording):
+                            if self.recording is r:
+                                self.stop(cancel=True)
+                        self.host.post_to_ui(stop_failed_session)
                     if not self.quit_event.is_set():
                         try:
                             self.engine.park()
