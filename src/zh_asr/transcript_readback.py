@@ -169,9 +169,10 @@ def read_transcript_readback(
                 output_key=output_key,
                 raw_value=raw_value,
                 objective_path=objective_path,
+                transcript_path=outputs.get("final") or outputs.get("markdown") or outputs.get("transcript"),
             )
             if candidate is not None:
-                candidate["artifact"]["transcript"] = {"path": outputs.get("final") or outputs.get("markdown") or outputs.get("transcript")}
+                candidate["artifact"].setdefault("transcript", {"path": None})
                 valid_candidates.append(candidate)
             else:
                 _record_rejection(rejected, job_id, reason, output_key)
@@ -383,6 +384,18 @@ def _body(path):
     return path.read_text(encoding="utf-8").partition("\n## Transcript\n")[2].strip()
 
 
+def _quick_path(objective_path):
+    return objective_path.with_name(objective_path.name.removesuffix(".objective-result.json") + ".md")
+
+
+def _quick_markdown(path, expected_text):
+    data = path.read_bytes()
+    header, marker, body = data.decode("utf-8").replace("\r\n", "\n").partition("\n## Transcript\n")
+    if not marker or body.strip() != (expected_text or "_No speech text returned._"):
+        raise ValueError("quick_transcript_mismatch")
+    return header, dict(path=str(path), sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+
+
 def _local_text(path, obj, digest, job, fallback):
     if (obj["objective_outcome"] != "speech_transcribed" or obj["coverage"]["status"] != "complete"
             or obj["coverage"].get("gap_ms") or obj["coverage"].get("excluded_ranges_ms")):
@@ -402,7 +415,6 @@ def _local_text(path, obj, digest, job, fallback):
         row, _ = _inspect_candidate(**source, allow_untimed=True)
     if not row:
         return
-    final = path.with_name(path.name.removesuffix(".objective-result.json") + ".md")
     if mode == "strict":
         from .audit import validate_strict_artifact_bundle
         receipt, data = _read_batch_record(obj["strict_receipt"], path.parent)
@@ -426,6 +438,7 @@ def _local_text(path, obj, digest, job, fallback):
                 return rows
             return
         final = files["final"]
+        row["artifact"]["transcript"] = {"path": str(final)}
         row["evidence_status"] = status
         row["text"] = _body(final)
         row["artifact"]["receipt"] = receipt
@@ -435,19 +448,16 @@ def _local_text(path, obj, digest, job, fallback):
             return
     else:
         from .audit import _markdown_field
-        header, _, body = final.read_text(encoding="utf-8").partition("\n## Transcript\n")
-        if body.strip() != row["text"]:
-            return
+        header, row["artifact"]["transcript"] = _quick_markdown(_quick_path(path), row["text"])
         if (row["evidence_status"] == "unknown" and len(obj["raw_artifacts"]) == 1
                 and _markdown_field(header, "Evidence status") == "not_applicable"
                 and _markdown_field(header, "Engine") == row["engine"] == obj["request"].get("engine")
                 and _markdown_field(header, "Objective result") == path.name
                 and _markdown_field(header, "Objective outcome") == row["objective_outcome"]):
             row["evidence_status"] = "not_applicable"
-    row["artifact"]["transcript"] = {"path": str(final)}
-    if (not fallback and mode == "strict" and status == "verified"
+    if (mode == "strict" and (fallback or status == "verified")
             and records["primary_json"]["sha256"] == row["artifact"]["raw_json"]["sha256"]):
-        # The verified receipt binds the complete Markdown file, including its header.
+        # The checked receipt binds the complete Markdown file, including its header.
         ref = records["final"]
         row["artifact"]["transcript"].update(sha256=ref["sha256"], size_bytes=ref["size_bytes"])
     return row
@@ -1181,6 +1191,7 @@ def _inspect_candidate(
     raw_value: str,
     objective_path: Path,
     allow_untimed: bool = False,
+    transcript_path: str | Path | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     job_id = str(job.get("job_id") or "")
     try:
@@ -1284,6 +1295,29 @@ def _inspect_candidate(
             "size_bytes": len(objective_bytes),
         },
     }
+    text = extract_text(raw_payload)
+    if transcript_path:
+        artifact["transcript"] = {"path": str(transcript_path)}
+        if objective.get("strict_receipt"):
+            try:
+                receipt, data = _read_batch_record(objective["strict_receipt"], objective_path.parent)
+                final, _ = _read_batch_record(json.loads(data)["artifacts"]["final"], Path(receipt["path"]).parent)
+                if not _same_path(_resolve_path(transcript_path), Path(final["path"])):
+                    return None, "strict_transcript_path_mismatch"
+                artifact.update(receipt=receipt, transcript=final)
+            except _INVALID_RECORD:
+                return None, "strict_transcript_invalid"
+        elif mode == "quick":
+            try:
+                expected = _quick_path(objective_path)
+                target = _resolve_path(transcript_path)
+                if _same_path(target, expected):
+                    _, artifact["transcript"] = _quick_markdown(target, text)
+                elif expected.is_file() or target.name.casefold() == expected.name.casefold():
+                    return None, "quick_transcript_path_mismatch"
+                # An older standalone text without the writer's Markdown file has no such binding.
+            except _INVALID_RECORD:
+                return None, "quick_transcript_invalid"
     selection_reason = (
         "Selected a valid timestamped artifact by timestamp availability, evidence, "
         "quality, coverage, and segment count; job freshness is not used as a quality claim."
@@ -1292,7 +1326,7 @@ def _inspect_candidate(
         {
             "job_id": job_id,
             "engine": engine,
-            "text": extract_text(raw_payload),
+            "text": text,
             "segments": segments,
             "total_segments": total_segments,
             "timed_segments": timed_segments,

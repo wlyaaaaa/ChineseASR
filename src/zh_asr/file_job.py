@@ -230,6 +230,11 @@ def _cached_channel(state: dict) -> bool:
 
 def _saved_success(state: dict) -> bool:
     artifact = state.get("artifact", {})
+    mode = artifact.get("mode")
+    if ((mode == "strict" and not artifact.get("receipt"))
+            or (mode in ("strict", "quick") and not artifact.get("transcript", {}).get("sha256"))):
+        # Older short-job caches recorded a path or a fresh hash without checking the writer's receipt.
+        return False
     refs = [ref for ref in artifact.values() if isinstance(ref, dict) and ref.get("sha256")]
     try:
         if (state.get("route") == "cloud" and not artifact.get("alignment")
@@ -245,7 +250,6 @@ def _saved_success(state: dict) -> bool:
 
 def _completed_local_bundle(state: dict, root: Path) -> dict:
     """Recover a fully written local bundle even if API terminal persistence was interrupted."""
-    from .result_writer import extract_text
     from .transcript_readback import _inspect_candidate, _read_long_transcript
     try:
         record = next(row for row in _read(root / "outputs/api/jobs.json").get("jobs", [])
@@ -295,17 +299,14 @@ def _completed_local_bundle(state: dict, root: Path) -> dict:
         if not transcript.is_file():
             return {}
         candidate, _ = _inspect_candidate(job=record, request_hash=state["source_audio_sha256"],
-            output_key=output_key, raw_value=str(raw), objective_path=objective)
+            output_key=output_key, raw_value=str(raw), objective_path=objective, transcript_path=transcript)
         if candidate is None:
             return {}
-        if mode == "quick":
-            text = extract_text(json.loads(raw.read_text("utf-8"))) or "_No speech text returned._"
-            if text not in transcript.read_text("utf-8"):
-                return {}
-        elif not transcript.read_text("utf-8").strip():
+        if mode == "strict" and not transcript.read_text("utf-8").strip():
             return {}
-        artifact = {**candidate["artifact"], "transcript": {"path": str(transcript),
-                    "size_bytes": transcript.stat().st_size, "sha256": file_sha256(transcript)}}
+        artifact = candidate["artifact"]
+        if "sha256" not in artifact["transcript"]:
+            artifact["transcript"].update(size_bytes=transcript.stat().st_size, sha256=file_sha256(transcript))
         return dict(status="succeeded", route="local", job_id=record["job_id"], out_dir=str(directory),
                     artifact=artifact, evidence_status=candidate["evidence_status"],
                     timestamps="available" if candidate["timed_segments"] else "unavailable",
