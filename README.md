@@ -146,6 +146,8 @@ cd <repo-root>
 
 ### 本地模式、专业复核与批量转写
 
+云转写免费期已过或云端不可用时，重要录音和存疑录音先用本地 `strict` 或 `long-strict` 出初稿。已有同一原音的可用初稿就直接复用。AI 按[项目规则](AGENTS.md)用现有订阅对照原音复听校对，保留原稿和分歧。
+
 ```powershell
 # 本地严格双模型
 .\scripts\asr-smart.ps1 -Audio C:\path\to\audio.wav -Mode strict -WaitSec 15 -Json
@@ -153,11 +155,8 @@ cd <repo-root>
 # 长音频，自适应引擎上限切片 + 断点续跑
 .\scripts\asr-smart.ps1 -Audio C:\path\to\long.wav -Mode long-strict -WaitSec 15 -Json
 
-# 明确为重要或专业录音时，可显式复核，由 ChineseASR 直接上传
-.\scripts\asr-professional-cloud.ps1 -Audio C:\path\to\important.wav -Important -CloudUploadAuthorized -Json
-
-# 当前选定的普通存疑本地转写可作显式质量复核；不会被标成重要录音
-.\scripts\asr-professional-cloud.ps1 -Audio C:\path\to\uncertain.wav -QualityReview -CloudUploadAuthorized -Json
+# 重要录音的本地初稿
+.\scripts\asr-smart.ps1 -Audio C:\path\to\important.wav -Mode strict -Important -WaitSec 15 -Json
 
 # 快速单模型，只在明确接受较少审计时使用
 .\scripts\asr-smart.ps1 -Audio C:\path\to\audio.wav -Mode quick -WaitSec 15 -Json
@@ -240,10 +239,12 @@ cd <repo-root>
 
 1. `-Important`：当前录音已被明确归类为重要或专业录音。请求仍写入 `importance=important`，回执仍为 `important_only=true`；
 2. `-CloudFirst` 不加 `-Important` 时是普通录音转写，`purpose=transcription`；不能和 `-QualityReview` 同时使用。`-QualityReview` 仍用于当前选定的本地存疑转写复核，`purpose=quality_review`、`important_only=false`；
-3. `-CloudFirst` 自带免费期内的自动上传依据，无需 `-CloudUploadAuthorized` 或 `-LocalOutDir`。既有 `-AutomaticReview -LocalOutDir <本地结果目录>` 保留为本地疑难结果的补跑路线；`-CloudUploadAuthorized` 仍表示调用方已取得本次明确上传授权；
+3. `-CloudFirst` 自带免费期内的自动上传依据，无需 `-CloudUploadAuthorized` 或 `-LocalOutDir`。已有本地稿件按 `pending_ai_session` 给出的 `next_command` 补跑，使用 `-AutomaticReview -LocalOutDir <本地结果目录>`，同样检查免费期和停用状态。
 4. 本机共享加密 Key 副本可读；缺失或不可读时返回具体原因，文件入口沿用本地兜底。
 
-`-Important` 和 `-QualityReview` 不能同时使用。云入口不会自动启动本地双引擎；是否补本地证据链及如何回核分歧，按 [项目规则](AGENTS.md) 和当次证据用途决定。
+`-Important` 和 `-QualityReview` 不能同时使用。云入口不会自动启动本地双引擎。免费期到期或云端不可用时，按[本地初稿与原音复听](#本地模式专业复核与批量转写)处理。云转写成功后，是否补本地证据链及如何回核分歧，按[项目规则](AGENTS.md)和当次证据用途决定。
+
+**单次授权上传可能另收费。** 仅在本人明确同意本次上传及可能产生的费用后，才可将 `-CloudUploadAuthorized` 与 `-Important` 或 `-QualityReview` 之一配合使用。此入口即使免费期已过也能上传。录音重要或初稿存疑本身不代表已获授权。
 
 ASR 使用 PCConfig 的 `vendor_key_copy.py` 只读本机副本，自行发送 HTTP 或 WebSocket 请求；正常发送不经密码中心取 Key 或转发。对话来源的资料期查询仍只读既有保护入口；上述自行启动的后台任务不查资料锁。
 
