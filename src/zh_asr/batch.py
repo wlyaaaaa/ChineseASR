@@ -21,6 +21,7 @@ from .pipeline import (
     transcribe_audio_many,
 )
 from .result_writer import beijing_timestamp, canonical_json_sha256, file_sha256
+from .transcript_readback import _batch_item_path
 
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".flac"}
@@ -421,7 +422,7 @@ def _batch_destination(
         # A different runtime is not reusable but may still own the last good copy.
         if saved != identity and (keep is not None or path.parent not in slots):
             continue
-        outcome = _cached_item_objective_outcome(state, saved)
+        outcome = _cached_item_objective_outcome(state, saved, path.parent)
         if outcome is not None:
             if not force and saved == identity:
                 return path.parent, outcome
@@ -450,7 +451,7 @@ def _batch_destination(
     return (slots[1] if keep == slots[0] else slots[0]), None
 
 
-def _cached_item_objective_outcome(state: dict, identity: dict) -> str | None:
+def _cached_item_objective_outcome(state: dict, identity: dict, item_dir: Path) -> str | None:
     if state.get("schema") != BATCH_ITEM_STATE_SCHEMA:
         return None
     mode = identity.get("mode")
@@ -478,7 +479,10 @@ def _cached_item_objective_outcome(state: dict, identity: dict) -> str | None:
     for key, record in output_records.items():
         if not isinstance(record, dict):
             return None
-        path = Path(str(record.get("path") or "")).expanduser()
+        try:
+            path = _batch_item_path(record["path"], output_records, item_dir)
+        except (KeyError, TypeError, ValueError):
+            return None
         expected_hash = record.get("sha256")
         expected_size = record.get("size_bytes")
         if (
@@ -496,6 +500,18 @@ def _cached_item_objective_outcome(state: dict, identity: dict) -> str | None:
         except OSError:
             return None
         outputs[str(key)] = str(path)
+
+    # The HTML player uses relative clip URLs. Its own hash does not cover
+    # the WAV bytes, which are bound to the exported notes by the review JSON.
+    if "quality_review" in outputs:
+        try:
+            review = json.loads(Path(outputs["quality_review"]).read_bytes())
+            for entry in review["entries"]:
+                clip = _batch_item_path(entry["clip"], output_records, item_dir)
+                if file_sha256(clip) != entry["clip_sha256"]:
+                    return None
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
 
     if long_layout:
         try:

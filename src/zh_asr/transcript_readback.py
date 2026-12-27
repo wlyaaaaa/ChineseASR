@@ -743,6 +743,18 @@ def _read_long_transcript(job: Mapping[str, Any], digest: str, objective_path: P
         return None
 
 
+def _batch_item_path(value: str, outputs: Mapping, item_dir: Path) -> Path:
+    """Follow a moved result tree, but keep explicit references to separate artifacts."""
+    stored = Path(value).expanduser()
+    if not stored.is_absolute():
+        return item_dir / stored
+    saved_dir = Path(outputs["objective_result"]["path"]).parent
+    final = next(key for key in ("final", "markdown", "transcript") if key in outputs)
+    if saved_dir == Path(outputs[final]["path"]).parent and stored.is_relative_to(saved_dir):
+        return item_dir / stored.relative_to(saved_dir)
+    return stored
+
+
 def _read_batch_candidates(root: Path, requested_hash: str, rejected: list, *, paths=None) -> list[dict[str, Any]]:
     candidates = []
     for path in sorted(root.rglob("batch-item.json")) if paths is None else paths:
@@ -755,8 +767,14 @@ def _read_batch_candidates(root: Path, requested_hash: str, rejected: list, *, p
             matches = True
             outputs = state["outputs"]
             final_key = next(key for key in ("final", "markdown", "transcript") if key in outputs)
-            final_ref, _ = _read_batch_record(outputs[final_key], path.parent)
-            objective_ref, data = _read_batch_record(outputs["objective_result"], path.parent)
+
+            def read_output(key):
+                ref = outputs[key]
+                delivered = _batch_item_path(ref["path"], outputs, path.parent)
+                return _read_batch_record({**ref, "path": delivered.absolute()}, path.parent)
+
+            final_ref, _ = read_output(final_key)
+            objective_ref, data = read_output("objective_result")
             objective = json.loads(data)
             if (validate_objective_result(objective) or objective["execution"]["status"] != "completed"
                     or identity.get("channel_index") is not None
@@ -770,7 +788,7 @@ def _read_batch_candidates(root: Path, requested_hash: str, rejected: list, *, p
                 if key not in outputs:
                     continue
                 try:
-                    _, review_data = _read_batch_record(outputs[key], path.parent)
+                    _, review_data = read_output(key)
                     review = json.loads(review_data)
                     if not isinstance(review, Mapping):
                         raise ValueError("batch_summary_not_object")
