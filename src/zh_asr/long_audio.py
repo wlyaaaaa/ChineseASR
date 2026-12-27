@@ -7,7 +7,7 @@ import os
 import re
 import uuid
 import wave
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Any, Mapping
@@ -20,7 +20,7 @@ from .audio_outcome import (
     write_objective_result,
 )
 from .audio_frontend import PreparedAudio, prepare_pcm16_mono
-from .config import load_model_config
+from .config import EngineSpec, load_model_config
 from .metadata import file_metadata, sha256_file
 from .pipeline import default_cache_dir, strict_transcribe_many
 from .result_writer import beijing_timestamp
@@ -235,6 +235,9 @@ def run_long_transcription(
         "resolved_primary_engine": resolved_primary_engine,
         "resolved_secondary_engine": resolved_secondary_engine,
         "model_config_sha256": sha256_file(model_config.path) if model_config.path.exists() else "",
+        "loaded_engines_sha256": _loaded_engines_sha256(
+            model_config, (resolved_primary_engine, resolved_secondary_engine),
+        ),
         "device": device,
         "cache_dir": str(resolved_cache_dir),
         "runtime_versions": _runtime_versions(
@@ -424,7 +427,6 @@ def run_long_transcription(
 
     objective_children = []
     for state in states:
-        # A failed retry may still have the previous run's paths in its chunk state.
         child = None
         if state.status == "succeeded" and state.evidence_status in {"verified", "provisional"}:
             child = load_objective_result(state.outputs.get("objective_result"))
@@ -571,6 +573,18 @@ def _engine_request_batch_limit(
         value = options.get("max_request_inputs", default)
         limits.append(_positive_int_option(engine_name, "max_request_inputs", value))
     return min(limits) if limits else default
+
+
+def _loaded_engines_sha256(config, names: tuple[str, ...]) -> str:
+    # The file can change after the caller loaded the engines, e.g. during VAD.
+    # Leave unknown engines to the existing per-batch error handling.
+    engines = {}
+    for name in names:
+        spec = config.engines.get(name)
+        if spec is not None:
+            engines[name] = {f.name: getattr(spec, f.name, None) for f in fields(EngineSpec)}
+    loaded = {"engines": engines, "aliases": getattr(config, "model_aliases", {})}
+    return hashlib.sha256(json.dumps(loaded, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def _runtime_artifact_identity(
@@ -751,7 +765,7 @@ def _build_states(
     states: list[ChunkState] = []
     for spec in specs:
         saved = existing_chunks.get(spec.chunk_id)
-        if saved:
+        if saved and all(saved.get(key) == value for key, value in spec.to_dict().items()):
             status = saved.get("status", "pending")
             if status == "running":
                 status = "stale"
@@ -881,6 +895,9 @@ def _globalize_chunk_objective(
 
 
 def _mark_chunk_failed(state: ChunkState, error: str) -> None:
+    # A failed retry must not feed the previous transcript or audit to the merger.
+    state.outputs.clear()
+    state.objective_outcome = "indeterminate"
     state.status = "failed"
     state.evidence_status = "unavailable"
     state.evidence_failures = [{"kind": "chunk_failure", "error": error}]
@@ -977,12 +994,21 @@ def _can_skip(
     )
     state.evidence_status = evidence_status
     state.evidence_failures = evidence_failures
-    if evidence_status not in {"verified", "provisional"}:
+    if evidence_status not in {"verified", "provisional"} or not state.outputs.get("receipt"):
         state.status = "stale"
         state.error = "Persisted strict evidence failed fresh bundle verification"
         return False
     objective_payload = load_objective_result(state.outputs.get("objective_result"))
-    objective_failures = validate_objective_result(objective_payload)
+    receipt = Path(state.outputs["receipt"])
+    objective_failures = validate_objective_result(objective_payload, strict_receipt={
+        "schema": "media.strict-receipt-ref.v1", "path": receipt.name, **file_metadata(receipt),
+    })
+    if not objective_failures:
+        analysis = objective_payload.get("analysis")
+        if (not isinstance(analysis, dict)
+                or analysis.get("source_path") != str(state.spec.audio_path)
+                or objective_payload["audio"]["raw_sha256"] != file_metadata(state.spec.audio_path)["sha256"]):
+            objective_failures.append("Persisted objective result belongs to a different chunk")
     if objective_failures:
         state.status = "stale"
         state.error = "Persisted objective result failed sidecar verification"
