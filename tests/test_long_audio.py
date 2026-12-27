@@ -900,6 +900,51 @@ class LongAudioTests(unittest.TestCase):
         self.assertIn("并携带缴费凭证", transcript)
         self.assertNotIn("overlap-removed", transcript)
 
+    def test_readback_after_overlap_keeps_later_repetition_in_its_original_clip(self):
+        from zh_asr.result_writer import file_sha256, text_sha256
+        from zh_asr.transcript_readback import read_transcript_versions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio, out = root / "meeting.wav", root / "api" / "job"
+            _write_wav(audio, seconds=5)
+            texts = ["开头。重复。", "重复。 重复。共3.5元。"]
+            words = [[("开头", 200), ("重复", 2300)], [("重复", 300), ("重复", 1300), ("共3.5元", 1880)]]
+
+            def strict(audio_path, **kwargs):
+                return _write_fake_outputs(audio_path, kwargs["out_dir"], texts[int(audio_path.stem[-1]) - 1],
+                    primary_engine=kwargs["primary_engine"], secondary_engine=kwargs["secondary_engine"])
+
+            def align(states, **kwargs):
+                (out / "quality").mkdir(exist_ok=True)
+                for state, text, tokens in zip(states, texts, words, strict=True):
+                    path = out / "quality" / f"{state.spec.chunk_id}.alignment.json"
+                    state.outputs["alignment_json"] = str(path)
+                    path.write_text(json.dumps(dict(schema="zh_asr.forced_alignment.v1", status="succeeded",
+                        audio_sha256=file_sha256(state.spec.audio_path), text=text, text_sha256=text_sha256(text),
+                        duration_ms=3000, model_identity="fixture", exact_text_coverage=True,
+                        items=[dict(text=w, start_ms=s, end_ms=s + 200) for w, s in tokens])), encoding="utf-8")
+                review = dict(schema="zh_asr.quality_review.v1", status="completed", needs_review=False,
+                              alignment_model="fixture")
+                (out / "quality.review.json").write_text(json.dumps(review), encoding="utf-8")
+                return review
+
+            with patch("zh_asr.quality_review.enhance_chunks", side_effect=align):
+                run_long_transcription(audio, out, chunk_sec=3, overlap_sec=1, strict_fn=strict)
+            digest = file_sha256(audio)
+            snapshot = root / "api" / "jobs.json"
+            row, = read_transcript_versions(snapshot, [digest])[digest]
+            self.assertEqual((row["text"], row["total_segments"], row["timed_segments"]),
+                             ("开头。重复。\n重复。共3.5元。", 4, 3))
+            self.assertEqual([(p["text"], p["start_ms"], p["raw_path"]) for p in row["segments"]],
+                             [("开头。", 200, "$.chunks[0].items[0:1]"), ("重复。", 3300, "$.chunks[1].items[1:2]"),
+                              ("共3.5元。", 3880, "$.chunks[1].items[2:3]")])
+            path = out / "quality" / "chunk-000002.alignment.json"
+            stale = json.loads(path.read_bytes())
+            stale.update(text="重复。共3.5元。", text_sha256=text_sha256("重复。共3.5元。"), items=stale["items"][1:])
+            path.write_text(json.dumps(stale), encoding="utf-8")
+            self.assertEqual(read_transcript_versions(snapshot, [digest])[digest][0]["segments"], row["segments"][:1])
+
     def test_run_long_transcription_prepares_mp3_and_records_derivative_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

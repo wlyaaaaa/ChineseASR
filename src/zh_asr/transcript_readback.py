@@ -471,7 +471,7 @@ def _long_text(path, obj, digest, job, *, search, row=None):
         row["quality"].update(status="unknown", needs_review=True)
         row["selection_reason"] = "Retained whole text matches the primary engine. Unreviewed, no sentence timing."
     sections = re.split(r"(?m)^### (chunk-\d+) \[.*?\]\s*", body)
-    texts, previous = [], ""
+    clips, previous = [], ""
     for chunk, child, key, body in zip(data["chunks"], obj["children"], sections[1::2], sections[2::2], strict=True):
         outputs = chunk["outputs"]
         ref, _ = _read_batch_record(child["strict_receipt"], Path(outputs["receipt"]).parent)
@@ -488,14 +488,14 @@ def _long_text(path, obj, digest, job, *, search, row=None):
         if child["objective_outcome"] == "speech_transcribed" and not strip_audit_markers(raw).strip():
             return
         previous = raw
-        texts.append(text)
+        clips.append((text, raw, size))
     if "text" not in row:
-        row["text"] = "\n".join(texts)
-        _long_timing(path.parent, row, data, obj, texts)
+        row["text"] = "\n".join(text for text, _, _ in clips)
+        _long_timing(path.parent, row, data, obj, clips)
     return row
 
 
-def _long_timing(root, row, manifest, obj, texts):
+def _long_timing(root, row, manifest, obj, clips):
     """Bind each machine paragraph to its own clip. Shared edges have no unique owner."""
     from .long_audio import ChunkSpec, _globalize_chunk_objective
     if (row["quality"]["review"]["status"] != "completed" or row["evidence_status"] != "verified"
@@ -508,7 +508,7 @@ def _long_timing(root, row, manifest, obj, texts):
         duration = obj["request"]["duration_ms"]
         if chunks[0]["start_ms"] != 0 or chunks[-1]["end_ms"] != duration:
             return
-        for i, (c, child, text) in enumerate(zip(chunks, obj["children"], texts, strict=True)):
+        for i, (c, child, (text, raw, removed)) in enumerate(zip(chunks, obj["children"], clips, strict=True)):
             start, end = c["start_ms"], c["end_ms"]
             left = chunks[i - 1]["end_ms"] if i else 0
             right = chunks[i + 1]["start_ms"] if i + 1 < len(chunks) else duration
@@ -524,15 +524,27 @@ def _long_timing(root, row, manifest, obj, texts):
             path = root / "quality" / (spec.chunk_id + ".alignment.json")
             ref = {}
             parts = None
-            if (child["objective_outcome"] == "speech_transcribed" and child["audio"]["raw_sha256"]
+            if (removed < len(raw) and child["objective_outcome"] == "speech_transcribed" and child["audio"]["raw_sha256"]
                     and Path(outputs.get("alignment_json") or "") == path):
-                parts = _aligned_sentences(path, child["audio"]["raw_sha256"], [{"text": text}], ref,
+                # The aligner saw the complete clip before the writer removed its shared prefix.
+                parts = _aligned_sentences(path, child["audio"]["raw_sha256"], [{"text": raw}], ref,
                                            (end - start, model), merge_crossing_words=True)
             if not parts:
                 total += max(1, len(_sentence_parts(text)))
                 continue
-            total += len(parts)
+            # Parts cover the suffix after any leading punctuation. Use positions, never a text
+            # search: the same words can occur again outside the shared interval.
+            offset = len(raw) - sum(len(p["text"]) for p in parts)
             for part in parts:
+                begin = offset
+                offset += len(part["text"])
+                if offset <= removed:
+                    continue
+                total += 1
+                if begin < removed:
+                    continue  # A cut inside this sentence has no separate start time.
+                if removed and begin == removed:
+                    part["text"] = part["text"].lstrip()
                 a, b = start + part["start_ms"], start + part["end_ms"]
                 if left <= a < b <= right:
                     refs[spec.chunk_id] = ref["alignment"]
