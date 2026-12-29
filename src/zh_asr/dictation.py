@@ -184,17 +184,82 @@ class PauseSegmenter:
         return result
 
 
-class QwenDictationEngine:
+class DesktopEngine:
     """Keep weights in RAM; hold the shared GPU lease only during a session.
 
     Parking on CPU avoids both repeated disk/model initialization and an idle
     tray app monopolizing the GPU used by other local tools.
     """
 
+    caption = False
+
     def __init__(self, settings: DictationSettings):
         self.settings = settings
         self.wrapper = None
         self.lease: GpuBrokerLease | None = None
+
+    def activate(self) -> None:
+        self.load()
+        if self.lease is not None:
+            self.lease.raise_if_lost()
+            return
+        lease = GpuBrokerLease("chineseasr", caption=self.caption)
+        lease.__enter__()
+        self.lease = lease
+        try:
+            from .adapters.qwen_asr import qwen_load_stage
+            import torch
+            if not torch.cuda.is_available():
+                raise RuntimeError("CUDA GPU is unavailable.")
+            with qwen_load_stage("move_to_gpu"):
+                self.network.to("cuda:0")
+        except BaseException:
+            self.park()
+            raise
+
+    def dispose(self) -> None:
+        """Quit directly, without copying GPU weights back to RAM first."""
+        lease, self.lease = self.lease, None
+        had_model = self.wrapper is not None
+        self.wrapper = None
+        try:
+            if had_model:
+                import torch
+                # CPU-resident weights need no full-heap GC before process exit.
+                # A live GPU lease does: free any cycles before admitting another job.
+                if lease is not None:
+                    import gc
+                    gc.collect()
+                if torch.cuda.is_initialized():
+                    torch.cuda.empty_cache()
+        finally:
+            if lease is not None:
+                lease.__exit__(None, None, None)
+
+    def park(self) -> None:
+        lease, self.lease = self.lease, None
+        if lease is None:
+            return
+        try:
+            import torch
+            if self.wrapper is not None:
+                try:
+                    self.network.to("cpu")
+                except Exception:
+                    # A failed transfer must not leave GPU weights behind a released lease.
+                    self.wrapper = None
+                    import gc
+                    gc.collect()
+                    raise
+            torch.cuda.empty_cache()
+        finally:
+            lease.__exit__(None, None, None)
+
+
+class QwenDictationEngine(DesktopEngine):
+    @property
+    def network(self):
+        return self.wrapper.model.model
 
     def load(self, *, desktop=False) -> None:
         if self.wrapper is not None:
@@ -214,25 +279,6 @@ class QwenDictationEngine:
         self.wrapper = get_adapter(spec.adapter).build_model(
             spec, "cpu", prepare_model_env(), config.model_aliases)
         self.wrapper.model.model.eval()
-
-    def activate(self) -> None:
-        self.load()
-        if self.lease is not None:
-            self.lease.raise_if_lost()
-            return
-        lease = GpuBrokerLease("chineseasr", ttl_seconds=120, renew_interval_seconds=20)
-        lease.__enter__()
-        self.lease = lease
-        try:
-            from .adapters.qwen_asr import qwen_load_stage
-            import torch
-            if not torch.cuda.is_available():
-                raise RuntimeError("CUDA GPU is unavailable.")
-            with qwen_load_stage("move_to_gpu"):
-                self.wrapper.model.model.to("cuda:0")
-        except BaseException:
-            self.park()
-            raise
 
     def transcribe(self, audio: np.ndarray) -> str:
         if not contains_speech(audio, self.settings.sample_rate, self.settings.min_speech_ms):
@@ -265,44 +311,6 @@ class QwenDictationEngine:
             self._infer(np.zeros(self.settings.sample_rate // 2, dtype=np.float32))
         finally:
             self.wrapper.model.max_new_tokens = limit
-
-    def dispose(self) -> None:
-        """Quit directly, without copying GPU weights back to RAM first."""
-        lease, self.lease = self.lease, None
-        had_model = self.wrapper is not None
-        self.wrapper = None
-        try:
-            if had_model:
-                import torch
-                # CPU-resident weights need no full-heap GC before process exit.
-                # A live GPU lease does: free any cycles before admitting another job.
-                if lease is not None:
-                    import gc
-                    gc.collect()
-                if torch.cuda.is_initialized():
-                    torch.cuda.empty_cache()
-        finally:
-            if lease is not None:
-                lease.__exit__(None, None, None)
-
-    def park(self) -> None:
-        lease, self.lease = self.lease, None
-        if lease is None:
-            return
-        try:
-            import torch
-            if self.wrapper is not None:
-                try:
-                    self.wrapper.model.model.to("cpu")
-                except Exception:
-                    # A failed transfer must not leave GPU weights behind a released lease.
-                    self.wrapper = None
-                    import gc
-                    gc.collect()
-                    raise
-            torch.cuda.empty_cache()
-        finally:
-            lease.__exit__(None, None, None)
 
 
 @dataclass(frozen=True)

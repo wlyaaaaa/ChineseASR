@@ -14,6 +14,7 @@ sys.path.append(r"E:\.agents\tools")
 from automation_context import is_background_automation
 
 from .config import project_root
+from .gpu_broker import request_caption_yield
 from .live_snapshot import refresh_after_change
 from .model_lifecycle import write_json_atomic
 from .process_control import managed_popen_kwargs, terminate_process_tree
@@ -183,6 +184,7 @@ def _http(url: str, *, method="GET") -> dict:
 
 def _gpu_wait_reason() -> str:
     try:
+        request_caption_yield()
         state = _http(BROKER)
         if state.get("ok") is not True:
             return "gpu_broker_unavailable"

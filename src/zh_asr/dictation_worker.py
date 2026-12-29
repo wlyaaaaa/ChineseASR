@@ -25,7 +25,7 @@ class DictationWorkerNotReady(DictationWorkerFailure):
     """A ready-only request cannot start or reload a model."""
 
 
-def _engine_main(connection, settings) -> None:
+def _engine_main(connection, settings, *, engine_type=None) -> None:
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w")
     if sys.stderr is None:
@@ -50,7 +50,7 @@ def _engine_main(connection, settings) -> None:
     from .adapters.qwen_asr import qwen_load_stage
     with qwen_load_stage("import_dictation"):
         from .dictation import QwenDictationEngine
-    engine = QwenDictationEngine(settings)
+    engine = (engine_type or QwenDictationEngine)(settings)
     try:
         while True:
             operation, argument = connection.recv()

@@ -1,5 +1,7 @@
 from collections import deque
 from contextlib import contextmanager
+from io import BytesIO
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -35,36 +37,108 @@ class CaptionTests(unittest.TestCase):
             panel.copy()
         self.assertEqual(list(panel.history), [(20, "甲"), (199, "乙 丙")])
 
-    def test_success_is_delivered_before_park_failure_and_next_phrase_reloads(self):
-        session = caption_audio.Session()
-        stamp = time.monotonic()
-        def capture(stop, cancel):
-            for phrase in ("甲", "乙"):
-                session.pending.append((stamp, phrase, stop, cancel))
-        session.capture = capture
-        engine = Mock(is_ready=True)
-        engine.transcribe.side_effect = lambda phrase: phrase
+    def test_drafts_coalesce_and_backlog_expires_by_capture_time(self):
+        s = caption_audio.Session()
+        stop, cancel = threading.Event(), threading.Event()
+        audio = np.ones(9600)
+        with patch.object(caption_audio.time, "monotonic", return_value=10) as now:
+            s.submit(audio, 0, True, stop, cancel)
+            now.return_value = 12.4
+            s.submit(audio, 0, False, stop, cancel)
+            self.assertEqual(len(s.pending), 2)
+            now.return_value = 12.6
+            s.submit(audio, 0, False, stop, cancel)
+            self.assertEqual([job[0] for job in s.pending], [12.6])
+            self.assertNotIn(12.6, s.spans)
+            s.submit(audio, 0, True, stop, cancel)
+            self.assertEqual(len(s.pending), 1)
+            self.assertIn(12.6, s.spans)
+
+    def test_draft_replaced_then_finalized_once_and_gpu_yields_to_silence_mic_and_broker(self):
+        s, engine, api = caption_audio.Session(), Mock(is_ready=True), Mock(available=True)
+        s.capture = lambda *_: None
+        engine.transcribe_ready.side_effect = lambda audio, **_: audio
+        mic, broker = threading.Event(), threading.Event()
+        api.named_mutex_exists.side_effect = lambda _: mic.is_set()
+        api.event_is_signaled.return_value = False
+
+        def wait(predicate):
+            end = time.monotonic() + 3
+            while not predicate() and time.monotonic() < end:
+                time.sleep(.01)
+            self.assertTrue(predicate())
+
+        def send(text, final):
+            s.last_voice = time.monotonic()
+            s.submit(text, 0, final, s.stop, s.cancel)
+
+        with patch.object(caption_audio, "ProcessDictationEngine", return_value=engine), \
+                patch.object(caption_audio, "_WinApi", return_value=api), \
+                patch.object(caption_audio, "broker_waiting", side_effect=broker.is_set):
+            try:
+                s.start()
+                for draft in ["今天", "今天天气"]:
+                    send(draft, False)
+                    wait(lambda: s.preview == draft)
+                    self.assertFalse(s.results)
+                for i, final in enumerate(["今天天气好", "明天呢"], 1):
+                    send(final, True)
+                    wait(lambda: len(s.results) == i)
+                    self.assertFalse(s.preview)
+                self.assertEqual([text for _, text in s.results], ["今天天气好", "明天呢"])
+                engine.park.assert_not_called()
+                s.last_voice -= 5
+                wait(lambda: engine.park.call_count == 1)
+                for i, demand in enumerate([mic, broker], 2):
+                    send("又有声音", False)
+                    wait(lambda: s.preview == "又有声音")
+                    demand.set()
+                    wait(lambda: engine.park.call_count == i)
+                    demand.clear()
+            finally:
+                s.close()
+                s.worker.join(3)
+            engine.dispose.assert_called_once()
+
+    def test_broker_yields_to_ollama_but_not_concurrent_ocr(self):
+        with patch.object(caption_audio.urllib.request, "urlopen") as get:
+            for pending in (0, 1):
+                data = {"ok": True, "leases": [{"owner": "localocr"}], "waiting_ollama_requests": pending}
+                get.return_value = BytesIO(json.dumps(data).encode())
+                self.assertEqual(caption_audio.broker_waiting(), bool(pending))
+
+    @patch.object(caption_audio, "_WinApi", lambda: SimpleNamespace(available=False))
+    def test_failed_park_does_not_retry_delivered_text(self):
+        s, engine = caption_audio.Session(), Mock(is_ready=True)
+        engine.transcribe_ready.return_value = "已完成"
+        engine.park.side_effect = TimeoutError
         engine.dispose.side_effect = lambda: setattr(engine, "is_ready", False)
         engine.load.side_effect = lambda: setattr(engine, "is_ready", True)
-        snapshots, parked = [], threading.Event()
-        def park():
-            snapshots.append(list(session.results))
-            if len(snapshots) == 1:
-                raise TimeoutError("park")
-            parked.set()
-        engine.park.side_effect = park
-        with patch.object(caption_audio, "ProcessDictationEngine", return_value=engine):
+        def capture(stop, cancel):
+            s.submit("已完成", 0, True, stop, cancel)
+        s.capture = capture
+        with patch.object(caption_audio, "ProcessDictationEngine", return_value=engine), \
+                patch.object(caption_audio, "broker_waiting", return_value=False), \
+                self.assertLogs(level="ERROR"):
             try:
-                session.start()
-                self.assertTrue(parked.wait(5))
+                s.start()
+                end = time.monotonic() + 3
+                while not engine.dispose.called and time.monotonic() < end:
+                    time.sleep(.01)
                 engine.dispose.assert_called_once()
+                engine.transcribe_ready.assert_called_once()
+                self.assertEqual([x[1] for x in s.results], ["已完成"])
+                s.last_voice = time.monotonic()
+                engine.transcribe_ready.return_value = "下一句"
+                engine.park.side_effect = None
+                s.submit("下一句", 0, True, s.stop, s.cancel)
+                while len(s.results) < 2 and time.monotonic() < end:
+                    time.sleep(.01)
                 engine.load.assert_called_once()
-                self.assertEqual(engine.transcribe.call_count, 2)
-                self.assertEqual(snapshots, [[(stamp, "甲")], [(stamp, "甲"), (stamp, "乙")]])
-                self.assertEqual(session.model_status, "")
+                self.assertEqual([x[1] for x in s.results], ["已完成", "下一句"])
             finally:
-                session.close()
-                session.worker.join(3)
+                s.close()
+                s.worker.join(3)
 
     def test_only_explicit_copy_writes_recent_capture_times_in_order(self):
         clipboard = Mock()
@@ -86,14 +160,53 @@ class CaptionTests(unittest.TestCase):
             path = Path(directory) / "window.json"
             panel = live.CaptionWindow.__new__(live.CaptionWindow)
             panel.session, panel.root, panel.size = Mock(), Mock(), 23
+            panel.defaults = live.defaults(screen)
             panel.geometry = lambda: (-940, 50, 800, 260)
             panel.history = live.History([(120, "正文")])
             with patch.object(live, "PREFS", path):
                 panel.close()
             panel.session.close.assert_called_once()
             self.assertEqual(live.placement(path, [screen, secondary]), (-940, 50, 800, 260, 23))
-            self.assertEqual(live.placement(path, [screen]), (1088, 748, 800, 260, 23))
+            self.assertEqual(live.placement(path, [screen]), (560, 684, 800, 260, 23))
             self.assertNotIn("正文", path.read_text(encoding="utf-8"))
+
+    def test_unversioned_geometry_migrates_to_primary_and_scales(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "caption.json"
+            path.write_text("[1778,1336,1070,372,21]")
+            primary = _DisplayMonitor("a", "main", 0, 0, 2880, 1740, True)
+            laptop = _DisplayMonitor("b", "1080p", -1920, 0, 1920, 1080)
+            self.assertEqual(live.placement(path, [laptop, primary]), (792, 1404, 1296, 240, 28))
+            panel = self.panel()
+            panel.session = Mock()
+            panel.defaults = live.defaults(primary)
+            panel.size = 28
+            panel.geometry = lambda: panel.defaults[:4]
+            with patch.object(live, "PREFS", path):
+                panel.close()
+            self.assertEqual(json.loads(path.read_text())["v"], 2)
+            self.assertEqual(live.placement(path, [laptop]), (-1392, 744, 864, 240, 21))
+
+    def test_control_zoom_keys_and_wheel_do_not_scroll(self):
+        panel = self.panel()
+        panel.font, panel.fit, panel.body = Mock(), Mock(), Mock()
+        panel.defaults = (792, 1404, 1296, 240, 28)
+        panel.size = 28
+        panel.size_timer = None
+        for key, expected in [("minus", 26), ("equal", 28), ("plus", 30),
+                              ("KP_Add", 32), ("KP_Subtract", 30), ("0", 28)]:
+            self.assertEqual(panel.key_zoom(SimpleNamespace(keysym=key, keycode=0)), "break")
+            self.assertEqual(panel.size, expected)
+        self.assertEqual(panel.scroll(SimpleNamespace(state=4, delta=-120)), "break")
+        self.assertEqual(panel.size, 26)
+        panel.body.yview_scroll.assert_not_called()
+        panel.zoom(50)
+        self.assertEqual(panel.size, 56)
+        panel.zoom(-60)
+        self.assertEqual(panel.size, 16)
+        for code, expected in [(107, 18), (109, 16), (187, 18), (189, 16), (48, 28)]:
+            panel.key_zoom(SimpleNamespace(keycode=code))
+            self.assertEqual(panel.size, expected)
 
     def test_loopback_packets_are_resampled_and_silence_is_not_submitted(self):
         for rate in (44100, 192000):
@@ -108,7 +221,14 @@ class CaptionTests(unittest.TestCase):
                         return packets.popleft()
                     stop.set()
                 session = caption_audio.Session()
-                clips = [audio for audio, _ in caption_audio.phrases(session, stop, rate, read, lambda: False)]
+                updates = list(caption_audio.phrases(session, stop, rate, read, lambda: False))
+                clips = [audio for audio, _, final in updates if final]
+                if audible:
+                    self.assertFalse(updates[0][2])
+                    self.assertEqual(len(updates[0][0]), 9600)
+                    self.assertTrue(updates[-1][2])
+                else:
+                    self.assertFalse(updates)
                 self.assertEqual(len(clips), int(audible))
                 if audible:
                     self.assertLessEqual(len(clips[0]), 32000)
@@ -133,7 +253,7 @@ class CaptionTests(unittest.TestCase):
             session.poll_replay()
         self.assertFalse(session.frames)
 
-    def test_capture_window_accounts_for_the_quiet_cut_before_the_four_second_limit(self):
+    def test_capture_window_accounts_for_the_quiet_cut_before_the_phrase_limit(self):
         session, stop = caption_audio.Session(), threading.Event()
         signal = np.ones((255, 320), np.float32)
         signal[158] *= .01
@@ -163,6 +283,7 @@ class CaptionTests(unittest.TestCase):
     def test_pause_and_close_stop_output_and_drop_audio_even_with_late_writes(self):
         for action in ("pause", "close"):
             s, sd = self.replay_session(), Mock()
+            sd.query_devices.return_value = {"default_samplerate": 48000}
             stamp = next(iter(s.spans))
             with patch.dict("sys.modules", sounddevice=sd):
                 s.replay(stamp)
@@ -171,11 +292,14 @@ class CaptionTests(unittest.TestCase):
             self.assertFalse(s.frames)
             self.assertIsNone(s.clip(stamp))
             self.assertIsNone(s.playing)
+            self.assertEqual(sd.play.call_args.args[1], 48000)
+            self.assertEqual(len(sd.play.call_args.args[0]), 150 * 320 * 3)
             sd.get_stream.return_value.abort.assert_called_once()
             sd.get_stream.return_value.close.assert_called_once()
 
     def test_playback_device_failure_does_not_leave_capture_muted(self):
         s, sd = self.replay_session(), Mock()
+        sd.query_devices.return_value = {"default_samplerate": 16000}
         sd.play.side_effect = OSError("output disconnected")
         with patch.dict("sys.modules", sounddevice=sd):
             s.replay(next(iter(s.spans)))
@@ -184,6 +308,7 @@ class CaptionTests(unittest.TestCase):
 
     def test_replay_discards_mixer_packets_and_reopens_only_after_tail_guard(self):
         s, sd = self.replay_session(), Mock()
+        sd.query_devices.return_value = {"default_samplerate": 16000}
         stamp = next(iter(s.spans))
         clock = Mock()
         now = time.monotonic()
@@ -219,6 +344,7 @@ class CaptionTests(unittest.TestCase):
 
     def test_click_switch_stop_and_auto_finish_update_only_the_active_row(self):
         panel, sd = self.panel(), Mock()
+        sd.query_devices.return_value = {"default_samplerate": 16000}
         panel.session = s = self.replay_session()
         first, second = s.spans
         panel.history.extend([(first, "甲"), (second, "乙")])
@@ -272,16 +398,18 @@ class CaptionTests(unittest.TestCase):
         self.assertEqual(opened, [0, 1])
         self.assertEqual(closed, opened)
 
+    @patch.object(caption_audio, "_WinApi", lambda: SimpleNamespace(available=False))
+    @patch.object(caption_audio, "broker_waiting", lambda: False)
     def test_pause_discards_inflight_and_releases_stream_and_worker_then_resume(self):
         closed, in_flight, finish = threading.Event(), threading.Event(), threading.Event()
         engine = Mock()
         parked = threading.Event()
         engine.park.side_effect = parked.set
-        def recognize(_):
+        def recognize(_, **kwargs):
             in_flight.set()
             finish.wait(3)
             return "上一轮"
-        engine.transcribe.side_effect = recognize
+        engine.transcribe_ready.side_effect = recognize
         @contextmanager
         def stream():
             try:
@@ -289,7 +417,8 @@ class CaptionTests(unittest.TestCase):
             finally:
                 closed.set()
         def one(settings, stop, *args):
-            yield np.ones(16000, np.float32), 0
+            settings.last_voice = time.monotonic()
+            yield np.ones(16000, np.float32), 0, True
             stop.wait(3)
         panel = self.panel()
         with patch.object(caption_audio, "loopback", stream), patch.object(caption_audio, "phrases", one), \
@@ -305,7 +434,7 @@ class CaptionTests(unittest.TestCase):
                 panel.root.clipboard_append.assert_called_once_with("已完成")
                 self.assertTrue(closed.wait(1))
                 self.assertFalse(panel.session.results)
-                engine.transcribe.side_effect = [GpuBrokerConflict("dictation active"), "本轮"]
+                engine.transcribe_ready.side_effect = [GpuBrokerConflict("dictation active"), "本轮"]
                 panel.toggle()
                 finish.set()
                 self.assertTrue(parked.wait(1))
@@ -323,12 +452,14 @@ class CaptionTests(unittest.TestCase):
             self.assertEqual(engine.park.call_count, 2)
             engine.dispose.assert_called_once()
 
-    def test_caption_language_does_not_override_dictation_settings(self):
+    def test_caption_model_does_not_override_dictation_settings(self):
         with patch("zh_asr.adapters.get_adapter") as adapter, patch("zh_asr.pipeline.prepare_model_env"):
-            for settings, expected in [(caption_audio.Session().settings, "auto"),
-                                       (DictationSettings.load(), "Chinese")]:
-                QwenDictationEngine(settings).load()
-                self.assertEqual(adapter.return_value.build_model.call_args.args[0].language, expected)
+            caption_audio.CaptionEngine(caption_audio.Session().settings).load()
+            spec = adapter.return_value.build_model.call_args.args[0]
+            self.assertEqual((spec.name, spec.language, spec.vad_model, spec.punc_model),
+                             ("sensevoice", "auto", None, None))
+            QwenDictationEngine(DictationSettings.load()).load()
+            self.assertEqual(adapter.return_value.build_model.call_args.args[0].language, "Chinese")
         self.assertEqual(DictationSettings.load().idle_unload_seconds, 1200)
 
     @unittest.skipUnless(os.name == "nt", "Windows tray")

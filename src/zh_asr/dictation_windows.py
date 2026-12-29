@@ -82,6 +82,7 @@ _HOOK_REFRESH_MS = 5000
 _HOOK_IDLE_SECONDS = 10.0
 
 _MUTEX_NAME = r"Local\ChineseASR.DictationHost.v1"
+DICTATION_BUSY = r"Local\ChineseASR.DictationBusy"
 _QUIT_EVENT_NAME = r"Local\ChineseASR.DictationHost.Quit.v1"
 _START_EVENT_NAME = r"Local\ChineseASR.DictationHost.Start.v1"
 _MODIFIER_KEYS = (
@@ -312,7 +313,7 @@ class _Platform(Protocol):
     def wait_for_modifiers_released(self, timeout: float) -> bool: ...
     def prepare_unicode_text(self, text: str) -> Callable[[], bool]: ...
     def send_menu_mask(self) -> bool: ...
-    def make_window_nonactivating(self, hwnd: int, show: bool = True) -> None: ...
+    def make_window_nonactivating(self, hwnd: int, show: bool = True, *, allow_click=False) -> None: ...
     def list_monitors(self) -> list[_DisplayMonitor]: ...
 
 
@@ -666,7 +667,7 @@ class _WinApi:
             inputs[index].union.ki.dwExtraInfo = _HOST_INPUT_EXTRA_INFO
         return int(self.user32.SendInput(2, inputs, ctypes.sizeof(_INPUT))) == 2
 
-    def make_window_nonactivating(self, hwnd: int, show: bool = True) -> None:
+    def make_window_nonactivating(self, hwnd: int, show: bool = True, *, allow_click=False) -> None:
         if not hwnd:
             return
         # Tk's ``winfo_id()`` is often an inner child HWND.  Window styles and
@@ -675,7 +676,8 @@ class _WinApi:
         top_level = self.get_root_window(hwnd) or hwnd
         handle = _HWND(top_level)
         style = int(self._get_window_long(handle, _GWL_EXSTYLE))
-        self._set_window_long(handle, _GWL_EXSTYLE, style | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE)
+        style = style & ~_WS_EX_NOACTIVATE if allow_click else style | _WS_EX_NOACTIVATE
+        self._set_window_long(handle, _GWL_EXSTYLE, style | _WS_EX_TOOLWINDOW)
         flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_FRAMECHANGED
         if show:
             flags |= _SWP_SHOWWINDOW
@@ -810,6 +812,7 @@ class WindowsHost:
         self._api = api or _WinApi()
         self._process_id = self._api.current_process_id()
         self._guard = instance_guard or SingleInstanceGuard(self._api)
+        self._dictation_busy = SingleInstanceGuard(self._api, DICTATION_BUSY)
         self._tk_module = tk_module
         self._tray_factory = tray_factory
         self._lock = threading.RLock()
@@ -1048,6 +1051,11 @@ class WindowsHost:
 
         with self._lock:
             self._busy = bool(busy)
+            # Signal captions from microphone open through delivery of the last phrase.
+            if busy:
+                self._dictation_busy.acquire()
+            else:
+                self._dictation_busy.release()
         self._events.put("refresh")
 
     def set_last_text(self, text: str) -> None:
@@ -2133,4 +2141,5 @@ class WindowsHost:
         if self._start_event_handle:
             self._api.close_handle(self._start_event_handle)
             self._start_event_handle = 0
+        self._dictation_busy.release()
         self._guard.release()

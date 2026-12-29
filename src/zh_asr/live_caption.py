@@ -1,4 +1,4 @@
-"""Non-activating Windows live captions. Run again to close the window."""
+"""Windows live captions. Show without activation, accept focus on click."""
 from collections import deque
 import ctypes
 import json
@@ -9,6 +9,8 @@ from tkinter.font import Font
 
 if __name__ == "__main__":
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "2")
+    os.environ.setdefault("MKL_NUM_THREADS", "2")
 
 from .caption_audio import Session
 from .config import project_root
@@ -20,19 +22,31 @@ MIN_W, MIN_H = 510, 140
 PREFS = project_root() / "outputs" / "dictation" / "caption.json"
 
 
+def defaults(screen):
+    w = min(screen.width, max(680, min(1440, round(screen.width * .45))))
+    h = min(240, screen.height)
+    return (screen.left + (screen.width - w) // 2, screen.top + max(0, screen.height - h - 96),
+            w, h, max(21, min(28, round(screen.width / 100))))
+
+
 def placement(path, monitors):
+    primary = next((m for m in monitors if m.primary), monitors[0])
+    layout = defaults(primary)
     try:
-        x, y, w, h, size = map(int, json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        x, y, w, h, size = None, None, 708, 192, 21
-    screen = next((m for m in monitors if x is not None and m.left <= x < m.left + m.width
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or saved.get("v") != 2:
+            return layout
+        x, y, w, h, size = (int(saved.get(k, v)) for k, v in zip(("x", "y", "w", "h", "size"), layout))
+    except (OSError, ValueError, TypeError, OverflowError):
+        return layout
+    screen = next((m for m in monitors if m.left <= x < m.left + m.width
                    and m.top <= y < m.top + m.height), None)
     if not screen:
-        screen = next((m for m in monitors if m.primary), monitors[0])
-        x, y = screen.left + screen.width - w - 32, screen.top + screen.height - h - 32
+        screen = primary
+        x, y = screen.left + (screen.width - w) // 2, screen.top + screen.height - h - 96
     w, h = min(screen.width, max(w, MIN_W)), min(screen.height, max(h, MIN_H))
     return (max(screen.left, min(x, screen.left + screen.width - w)),
-            max(screen.top, min(y, screen.top + screen.height - h)), w, h, max(14, min(size, 40)))
+            max(screen.top, min(y, screen.top + screen.height - h)), w, h, max(16, min(size, 56)))
 
 
 class History(deque):
@@ -60,6 +74,7 @@ class CaptionWindow:
         self.history, self.session, self.running = History(), Session(), False
         self.pinned = self.follow = True
         self.status = self.hover = self.notice = ""
+        self.size_timer = None
         self.tip_timer = self.reset_timer = None
         self.drag = None
         root = self.root = tk.Tk()
@@ -67,12 +82,14 @@ class CaptionWindow:
         root.title("实时字幕")
         root.overrideredirect(True)
         root.attributes("-topmost", True, "-alpha", .96)
-        x, y, w, h, self.size = placement(PREFS, api.list_monitors())
+        monitors = api.list_monitors()
+        self.defaults = defaults(next((m for m in monitors if m.primary), monitors[0]))
+        x, y, w, h, self.size = placement(PREFS, monitors)
         root.geometry(f"{w}x{h}+{x}+{y}")
         self.canvas = tk.Canvas(root, bg=BODY, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.body = tk.Text(root, highlightthickness=0, bd=0, bg=BODY, fg=INK, wrap="char",
-                            spacing1=4, spacing2=8, spacing3=4, cursor="arrow", takefocus=False)
+                            spacing1=4, spacing2=8, spacing3=4, pady=0, cursor="arrow", takefocus=False)
         self.font = Font(root, family=FONT, size=-self.size)
         self.body.configure(font=self.font)
         self.body.bindtags((str(self.body), str(root)))
@@ -92,14 +109,15 @@ class CaptionWindow:
         self.canvas.bind("<B1-Motion>", self.move)
         self.canvas.bind("<ButtonRelease-1>", lambda _: setattr(self, "drag", None))
         root.bind("<MouseWheel>", self.scroll)
+        root.bind("<Control-KeyPress>", self.key_zoom)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.zoom(0)
+        self.fit(h)
 
     def run(self):
         self.root.update_idletasks()
         self.api.make_window_nonactivating(self.root.winfo_id(), show=False)
         self.root.deiconify()
-        self.api.make_window_nonactivating(self.root.winfo_id())
+        self.api.make_window_nonactivating(self.root.winfo_id(), allow_click=True)
         hwnd = ctypes.c_void_p(self.api.get_root_window(self.root.winfo_id()))
         # DWMSBT_TRANSIENTWINDOW on Windows 11, tinted surface when unavailable.
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(ctypes.c_int(3)), 4)
@@ -118,7 +136,8 @@ class CaptionWindow:
 
     def fit(self, height):
         row = self.font.metrics("linespace") + 8
-        self.body.place(x=32, y=58, relwidth=1, width=-60, height=max(1, (height-76)//row)*row+2)
+        pixels = max(1, (height-72)//row) * row
+        self.body.place(x=32, y=min(58, height-pixels-8), relwidth=1, width=-60, height=pixels)
         if self.follow:
             self.root.after_idle(self.bottom)
 
@@ -129,7 +148,8 @@ class CaptionWindow:
         c.create_rectangle(0, 0, w, 44, fill="#E9EFF9", outline="")
         c.create_line(0, 44, w, 44, fill="#D5DEEB")
         c.create_oval(21, 17, 32, 28, fill=GREEN if self.running else "#9097A0", outline="")
-        c.create_text(44, 22, text="实时字幕", anchor="w", font=(FONT, -17), fill=INK)
+        title = f"字号 {self.size}" if self.size_timer else "实时字幕"
+        c.create_text(44, 22, text=title, anchor="w", font=(FONT, -17), fill=INK)
         self.centers = dict(zip(self.actions, (w-341, w-296, w-248, w-203, w-117, w-31)))
         for name, x in self.centers.items():
             if name == "copy":
@@ -180,6 +200,7 @@ class CaptionWindow:
                 x=min(self.centers[key], self.root.winfo_width()-48), y=44, anchor="n"))
 
     def press(self, e):
+        self.root.focus_set()
         key = self.target(e)
         self.hint("")
         if key in self.actions:
@@ -211,14 +232,35 @@ class CaptionWindow:
         self.paint()
 
     def zoom(self, delta):
-        self.size = max(14, min(40, self.size+delta))
+        self.size = max(16, min(56, self.size+delta)) if delta else self.defaults[4]
         self.font.configure(size=-self.size)
         self.fit(self.root.winfo_height())
+        if self.size_timer:
+            self.root.after_cancel(self.size_timer)
+        def reset():
+            self.size_timer = None
+            self.paint()
+        self.size_timer = self.root.after(1200, reset)
+        self.paint()
+
+    def key_zoom(self, e):
+        # Windows reports OEM virtual keys even when Ctrl changes the character.
+        delta = {189: -2, 109: -2, 187: 2, 107: 2, 48: 0, 96: 0}.get(e.keycode)
+        if delta is None:
+            delta = {"minus": -2, "KP_Subtract": -2, "equal": 2, "plus": 2,
+                     "KP_Add": 2, "0": 0, "KP_0": 0}.get(e.keysym)
+        if delta is not None:
+            self.zoom(delta)
+            return "break"
 
     def bottom(self):
-        self.body.yview_moveto(1)
+        self.body.yview("end")
+        self.body.see("end-1c")
 
     def scroll(self, e):
+        if e.state & 4:
+            self.zoom(2 if e.delta > 0 else -2)
+            return "break"
         self.body.yview_scroll(-1 if e.delta > 0 else 1, "units")
         self.follow = self.body.yview()[1] >= .9999
         self.draw_replay()
@@ -235,6 +277,7 @@ class CaptionWindow:
         self.body.config(cursor="arrow")
 
     def listen(self, event):
+        self.root.focus_set()
         stamp = self.session.playing if event.widget == self.highlight else self.point(event)
         if stamp is not None:
             self.session.replay(stamp)
@@ -319,23 +362,30 @@ class CaptionWindow:
         if self.api.event_is_signaled(self.close_event):
             self.close()
             return
-        status = "已暂停"
+        status, preview = "已暂停", ""
         before = len(self.history)
         if self.running:
             self._drain_results()
-            status = self.session.audio_status or self.session.model_status
+            preview = self.session.preview
+            status = self.session.audio_status or self.session.model_status or preview
+            loading = self.session.loading_since
+            if loading is not None and not status:
+                status = f"正在加载字幕模型… {int(time.monotonic() - loading)} 秒"
             if not self.history and not status:
                 status = "等待电脑播放声音…"
         removed = self.history.expire(time.monotonic())
-        if removed or before != len(self.history) or self.status != status:
+        changed = removed or before != len(self.history) or self.status is None
+        if changed or self.status != status:
             self.status = status
             row, column = self.body.index("@0,0").split(".")
-            self.body.delete("1.0", "end")
-            for i, (_, line) in enumerate(self.history):
-                self.body.insert("end", ("\n" if i else "") + line,
-                                 "old" if i < len(self.history)-2 else "")
-            if status and (not self.history or self.running):
-                self.body.insert("end", ("\n" if self.history else "") + status, "old")
+            if changed:
+                self.body.delete("1.0", "end")
+                for i, (_, line) in enumerate(self.history):
+                    self.body.insert("end", ("\n" if i else "") + line,
+                                     "old" if i < len(self.history)-2 else "")
+            start = f"{len(self.history)}.end" if self.history else "1.0"
+            tail = ("\n" if self.history else "") + status if status and (not self.history or self.running) else ""
+            self.body.replace(start, "end-1c", tail, "" if preview and status == preview else "old")
             if self.follow and self.session.playing is None:
                 self.bottom()
             else:
@@ -347,7 +397,14 @@ class CaptionWindow:
         self.session.close()
         try:
             PREFS.parent.mkdir(parents=True, exist_ok=True)
-            PREFS.write_text(json.dumps([*self.geometry(), self.size]), encoding="utf-8")
+            # Keep untouched defaults responsive to a change of primary display.
+            saved = {"v": 2}
+            geometry = self.geometry()
+            if geometry != self.defaults[:4]:
+                saved.update(zip(("x", "y", "w", "h"), geometry))
+            if self.size != self.defaults[4]:
+                saved["size"] = self.size
+            PREFS.write_text(json.dumps(saved), encoding="utf-8")
         finally:
             self.root.destroy()
 

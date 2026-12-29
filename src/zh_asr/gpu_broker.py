@@ -33,7 +33,19 @@ _BROKER_TIMEOUT_SECONDS = 10
 _INTERRUPTED = (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, IncompleteRead)
 GPU_BROKER_CHILD_TOKEN_ENV = "ZH_ASR_GPU_BROKER_CHILD_TOKEN"
 GPU_BROKER_OWNERS = frozenset({"chineseasr", "chineseasr-cli"})
+CAPTION_YIELD = r"Global\ChineseASR.CaptionGpuYield"
 _VERIFIED_WORKER_LEASE: ContextVar[dict | None] = ContextVar("asr_verified_worker_lease", default=None)
+
+
+def request_caption_yield():
+    """The broker serializes ASR, but only exposes Ollama waiters in status."""
+    if os.name != "nt":
+        return
+    from .dictation_windows import _WinApi
+    api = _WinApi()
+    deadline = time.monotonic() + 1
+    while api.signal_existing_event(CAPTION_YIELD) and time.monotonic() < deadline:
+        time.sleep(.02)  # the caption owner closes its event after returning the lease
 
 
 def _default_transport(base_url: str) -> Transport:
@@ -156,12 +168,14 @@ class GpuBrokerLease:
         ttl_seconds: int = 120,
         renew_interval_seconds: int = 20,
         transport: Transport | None = None,
+        caption: bool = False,
     ) -> None:
         self.owner = owner
         self.base_url = (base_url or os.environ.get("LOCAL_GPU_BROKER_URL") or "http://127.0.0.1:32100").rstrip("/")
         self.ttl_seconds = ttl_seconds
         self.renew_interval_seconds = renew_interval_seconds
         self.transport = transport or _default_transport(self.base_url)
+        self._prioritize = not caption and transport is None and owner in GPU_BROKER_OWNERS
         self.token = ""
         self._stop = threading.Event()
         self._renew_thread: threading.Thread | None = None
@@ -170,6 +184,8 @@ class GpuBrokerLease:
         self._on_lost: Callable[[GpuBrokerLeaseLost], None] | None = None
 
     def __enter__(self):
+        if self._prioritize:
+            request_caption_yield()
         result = self.transport(
             "acquire", {"owner": self.owner, "ttl_seconds": self.ttl_seconds, "owner_pid": os.getpid()}
         )
