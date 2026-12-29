@@ -23,7 +23,7 @@ from .result_writer import (
 )
 from .risk_rules import RuleHit, evaluate_risk_rules
 from .text_normalizer import to_simplified
-from .text_comparison import normalize_comparison, critical_differences
+from .text_comparison import align_segment_evidence, normalize_comparison, critical_differences
 
 
 SELECTION_POLICY = "primary_preserving_no_majority_vote_no_semantic_rewrite"
@@ -163,6 +163,7 @@ def build_audit_report(
         primary_segment_evidence,
         secondary_segment_evidence,
         conflict_threshold,
+        critical_terms,
     )
     quality_hits = tuple(RuleHit(id="incomplete_generation", severity="high",
         message="An engine may have reached its generation limit; replay or split the audio.",
@@ -1207,9 +1208,10 @@ def _build_disagreements(
     primary_segments: tuple[TranscriptSegment, ...],
     secondary_segments: tuple[TranscriptSegment, ...],
     conflict_threshold: float,
+    critical_terms: tuple[str, ...],
 ) -> tuple[Disagreement, ...]:
     records: list[Disagreement] = []
-    for primary, secondary in _align_segments(primary_segments, secondary_segments):
+    for primary, secondary in align_segment_evidence(primary_segments, secondary_segments, critical_terms):
         primary_text = primary.text if primary else ""
         secondary_text = secondary.text if secondary else ""
         primary_norm = _normalize_for_compare(to_simplified(primary_text))
@@ -1237,17 +1239,12 @@ def _build_disagreements(
                 review_required=primary is None
                 or secondary is None
                 or similarity < conflict_threshold
-                or bool(critical_differences(primary_text, secondary_text)),
+                or bool(critical_differences(primary_text, secondary_text, critical_terms)),
                 audio_start_ms=start_ms,
                 audio_end_ms=end_ms,
             )
         )
     return tuple(records)
-
-
-def _align_segments(primary_segments, secondary_segments):
-    from .text_comparison import align_segment_evidence
-    return align_segment_evidence(primary_segments, secondary_segments)
 
 
 def _combined_audio_span(
