@@ -540,7 +540,7 @@ def _long_timing(root, row, manifest, obj, clips):
                 parts = _aligned_sentences(path, child["audio"]["raw_sha256"], [{"text": raw}], ref,
                                            (end - start, model), merge_crossing_words=True)
             if not parts:
-                total += max(1, len(_sentence_parts(text)))
+                total += max(1, len(_sentence_parts(text, join_punctuation=True)))
                 continue
             # Parts cover the suffix after any leading punctuation. Use positions, never a text
             # search: the same words can occur again outside the shared interval.
@@ -1058,8 +1058,21 @@ def _original_important(result, important):
                     "provider_request_id", "text"} for c in result["chunks"]))
 
 
-def _sentence_parts(text):
-    return re.findall(r"[^，。！？；\n]+[，。！？；\n]*", text)
+def _punctuation_only(text):
+    return (all(c.isspace() or unicodedata.category(c).startswith("P") for c in text)
+            and not normalize_comparison(text))
+
+
+def _sentence_parts(text, *, join_punctuation=False):
+    parts = []
+    for part in re.findall(r"[^，。！？；\n]+[，。！？；\n]*", text):
+        # A closing quote after a full stop belongs to the same spoken interval.
+        if join_punctuation and _punctuation_only(part):
+            if parts:
+                parts[-1] += part
+        else:
+            parts.append(part)
+    return parts
 
 
 def _aligned_sentences(path, digest, chunks, artifact, local=None, *, merge_crossing_words=False):
@@ -1081,12 +1094,13 @@ def _aligned_sentences(path, digest, chunks, artifact, local=None, *, merge_cros
                 or data["audio_sha256"] != digest or data["text_sha256"] != text_sha256(text)
                 or data["exact_text_coverage"] is not True):
             return
-        if (local and data["items"] == [] and text and not normalize_comparison(text)
-                and all(c.isspace() or unicodedata.category(c).startswith("P") for c in text)):
+        if local and data["items"] == [] and text and _punctuation_only(text):
             return []
         words, sentences, index, previous = data["words"], [], 0, 0
         limit = round(data["duration_seconds"] * 1000)
-        parts = iter(_sentence_parts(original))
+        # Keep the original strict projection first. Recover new local times only
+        # through the caller's verified, completed-review path.
+        parts = iter(_sentence_parts(original, join_punctuation=not local or merge_crossing_words))
         merged = False
         for part in parts:
             target, matched, first = normalize_comparison(strip_audit_markers(part) if local else part), "", index
