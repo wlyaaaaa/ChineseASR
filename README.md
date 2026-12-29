@@ -8,7 +8,7 @@
 
 `ChineseASR` 的目标是把中文录音转成可审计、低幻觉、可复现的文本。本地引擎面向 Windows + CUDA 工作站，quick 使用 `SenseVoiceSmall`，strict 使用 `Qwen3-ASR-1.7B + SenseVoiceSmall`。
 
-项目同时提供录音转写和 Windows 桌面语音输入。本文是使用入口；项目执行规则见 `AGENTS.md`，机器状态以 PCConfig 和 Windows 现场为准。
+项目同时提供录音转写、Windows 桌面语音输入和电脑播放声音的实时字幕。本文是使用入口；项目执行规则见 `AGENTS.md`，机器状态以 PCConfig 和 Windows 现场为准。
 
 ## Win+H / Ctrl+Win+H 语音输入
 
@@ -61,6 +61,14 @@ AI 选中的普通录音和后台提交的录音都走[统一文件入口](#一�
 ### 所选 WAV 的热识别会话
 
 `python -m zh_asr.realtime` 通过标准输入/输出 JSONL 连续处理所选 WAV，不开端口、不写录音或文字日志。启动先冷加载一次、GPU 预热并回 CPU/RAM；收到 `event=ready` 后才接消息，回执含 `coldLoad`、`warmup`、`park` 耗时和实际 `workerPID`。逐行发送 `{"action":"transcribe","path":"E:/selected.wav","request_id":"opaque","budget_seconds":10}`，同一 worker 按听写配置的 `max_chunk_sec` 连续覆盖最多 60 秒全文；源文件只读，结果绑定 SHA-256、时长、每段起止与真实耗时。结果一出就返回，连续 3 秒没有新请求才把模型放回 CPU/RAM 并释放 GPU 租约，所以连续几条语音不用来回搬模型；放回失败会清理 worker，下一条返回 `not_ready`。请求共享最多 10 秒预算，失败或超时不返回成功；`partial`/`empty` 不表示无语音或已完整理解。`status` 核验模型已准备且 child 仍活；未就绪不自动重载，只有显式 `prepare` 或重新启动才能准备。`close` 或 stdin EOF 清理 worker。此入口不接答案、热词或润色。运行需要既有环境及模型缓存；独立 worktree 应复用原项目 `models` 目录联接，不复制权重。
+
+## 电脑播放声音的实时字幕
+
+右键听写托盘，选 **实时字幕** 打开小窗。再次选择或点 × 关闭。也可在已安装听写和 Qwen 依赖的项目环境运行 `.\.venv\Scripts\pythonw.exe -m zh_asr.live_caption`。窗口默认在主屏右下角置顶，不抢输入焦点。拖标题栏移动，拖边缘或右下角缩放，A− / A+ 调字号，图钉切换置顶。滚轮上翻可停在原处，滚回底部继续跟随。
+
+字幕用 Windows 原生 WASAPI 环回跟随默认播放设备，只听电脑播放的混合声音，无需虚拟声卡。静音和无语音片段跳过。语音停顿约 400 毫秒或一段达到 4 秒时，交给本地 Qwen3-ASR 自动识别原语言。首次加载和显卡排队会延迟出字，短句按段滚动，不做翻译。字幕不写入输入框，不占用听写快捷键。
+
+点暂停即停止采集，继续时从当下听起。识别每段后通过 LocalGpuBroker 归还显卡，空闲卸载沿用听写设置。关闭时退出字幕进程。音频和文字仅在内存中处理，只有点 **复制近 3 分钟** 才写剪贴板，按采集片段结束时间取近 180 秒已识别的正文。位置、尺寸和字号保存在本机 `outputs/dictation/caption.json`。
 
 ## 文件转写质量与模型维护
 

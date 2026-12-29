@@ -2051,12 +2051,17 @@ class WindowsHost:
 
     def _build_pystray_icon(self) -> object:
         import pystray
+        import subprocess
         from PIL import Image, ImageDraw
+
+        def toggle_caption(*_):
+            subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")),
+                              "-m", "zh_asr.live_caption"], creationflags=subprocess.CREATE_NO_WINDOW)
 
         icon_path = Path(__file__).resolve().parents[2] / "assets" / "chinese-dictation.ico"
         try:
-            image = Image.open(icon_path).convert("RGBA")
-            image.load()
+            with Image.open(icon_path) as source:
+                image = source.convert("RGBA")
         except Exception:
             # Keep the tray available when a source checkout is incomplete or
             # an installed asset is unreadable.
@@ -2069,6 +2074,7 @@ class WindowsHost:
             pystray.MenuItem("显示/隐藏听写", lambda *_: self._events.put("toggle")),
             pystray.MenuItem("取消本次听写", lambda *_: self._events.put("cancel")),
             pystray.MenuItem("复制最近识别文字", lambda *_: self.copy_text()),
+            pystray.MenuItem("实时字幕", toggle_caption),
             pystray.MenuItem("暂时释放/恢复两组快捷键", lambda *_: self._events.put("release")),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出中文听写", lambda *_: self._events.put("quit")),
