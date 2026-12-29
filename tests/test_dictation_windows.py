@@ -239,6 +239,19 @@ class FakeTray:
 
 
 class WindowsHostTests(unittest.TestCase):
+    def test_trigger_time_travels_with_each_queued_hotkey_only(self):
+        host = self.make_host()
+        triggers = []
+        host.on_hotkey = lambda: triggers.append(host.hotkey_trigger_ns)
+        with patch("zh_asr.dictation_windows.time.monotonic_ns", side_effect=[10, 20]):
+            host._handle_keyboard_event(KeyboardEvent(_VK_LWIN, _WM_KEYDOWN))
+            for _ in range(2):
+                host._handle_keyboard_event(KeyboardEvent(_VK_H, _WM_KEYDOWN))
+                host._handle_keyboard_event(KeyboardEvent(_VK_H, _WM_KEYUP))
+        host._events.put("toggle")
+        host._dispatch_pending_events()
+        self.assertEqual(triggers, [10, 20, None])
+
     def make_host(self):
         self.api = FakeWindowsApi()
         self.calls: list[str] = []
