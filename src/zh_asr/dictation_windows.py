@@ -1721,7 +1721,7 @@ class WindowsHost:
             LOG.warning("could not register dictation keyboard hook; will retry: %s", error)
             return
         if not previous:
-            LOG.info("dictation keyboard hook registered for Win+H and Ctrl+Win+H")
+            LOG.info("keyboard hook registered for Win+H, Ctrl+Win+H and Shift+Win+H")
         elif not self._api.uninstall_keyboard_hook(previous):
             LOG.warning("registered a replacement; Windows could not remove the previous keyboard hook")
         self._hook_last_activity = time.monotonic()
@@ -1817,9 +1817,10 @@ class WindowsHost:
                     if up:
                         self._suppress_h = False
                     return down or up
-                if self._shortcut_released:
+                caption = bool(self._shift_keys)
+                if (caption and self._ctrl_keys) or (not caption and self._shortcut_released):
                     return False
-                if down and self._win_keys and not self._alt_keys and not self._shift_keys:
+                if down and self._win_keys and not self._alt_keys:
                     trigger_ns = time.monotonic_ns()
                     self._suppress_h = True
                     # Mark the gesture without swallowing Win-up or producing text.
@@ -1827,7 +1828,7 @@ class WindowsHost:
                         self._api.send_menu_mask()
                     except Exception:
                         pass
-                    self._events.put(("toggle", trigger_ns))
+                    self._events.put("caption" if caption else ("toggle", trigger_ns))
                     return True
 
             if event.vk_code == _VK_ESCAPE:
@@ -1912,6 +1913,8 @@ class WindowsHost:
                     self._invoke_callback(self.on_hotkey, "切换听写失败")
                 finally:
                     self.hotkey_trigger_ns = None
+            elif action == "caption":
+                self._invoke_callback(self._toggle_caption, "切换实时字幕失败")
             elif action == "cancel":
                 self._invoke_callback(self.on_cancel, "取消听写失败")
             elif action == "copy":
@@ -2049,14 +2052,15 @@ class WindowsHost:
             self._tray_thread = None
             self.show("托盘图标不可用", "Win+H 或 Ctrl+Win+H 仍可开始或停止听写", recording=None, error=True)
 
+    @staticmethod
+    def _toggle_caption(*_):
+        import subprocess
+        subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")),
+                          "-m", "zh_asr.live_caption"], creationflags=subprocess.CREATE_NO_WINDOW)
+
     def _build_pystray_icon(self) -> object:
         import pystray
-        import subprocess
         from PIL import Image, ImageDraw
-
-        def toggle_caption(*_):
-            subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")),
-                              "-m", "zh_asr.live_caption"], creationflags=subprocess.CREATE_NO_WINDOW)
 
         icon_path = Path(__file__).resolve().parents[2] / "assets" / "chinese-dictation.ico"
         try:
@@ -2074,7 +2078,7 @@ class WindowsHost:
             pystray.MenuItem("显示/隐藏听写", lambda *_: self._events.put("toggle")),
             pystray.MenuItem("取消本次听写", lambda *_: self._events.put("cancel")),
             pystray.MenuItem("复制最近识别文字", lambda *_: self.copy_text()),
-            pystray.MenuItem("实时字幕", toggle_caption),
+            pystray.MenuItem("实时字幕", self._toggle_caption),
             pystray.MenuItem("暂时释放/恢复两组快捷键", lambda *_: self._events.put("release")),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出中文听写", lambda *_: self._events.put("quit")),

@@ -374,20 +374,28 @@ class WindowsHostTests(unittest.TestCase):
                 self.assertEqual(["toggle"], self.calls)
                 self.assertEqual(1, self.api.menu_masks)
 
-    def test_win_alt_h_and_win_shift_h_are_left_entirely_to_windows(self):
-        for modifier in (_VK_LMENU, _VK_LSHIFT):
-            with self.subTest(modifier=modifier):
-                host = self.make_host()
-                self.assertFalse(host._handle_keyboard_event(KeyboardEvent(modifier, _WM_KEYDOWN)))
-                self.assertFalse(host._handle_keyboard_event(KeyboardEvent(_VK_LWIN, _WM_KEYDOWN)))
-                self.assertFalse(host._handle_keyboard_event(KeyboardEvent(_VK_H, _WM_KEYDOWN)))
-                self.assertFalse(host._handle_keyboard_event(KeyboardEvent(_VK_H, _WM_KEYUP)))
-                self.assertFalse(host._handle_keyboard_event(KeyboardEvent(_VK_LWIN, _WM_KEYUP)))
-                self.assertFalse(host._handle_keyboard_event(KeyboardEvent(modifier, _WM_KEYUP)))
+    def test_caption_and_dictation_hotkeys_do_not_cross_trigger_or_repeat(self):
+        for injected in (False, True):
+            host = self.make_host()
+            host._toggle_caption = lambda: self.calls.append("caption")
+            def key(vk, message):
+                return host._handle_keyboard_event(KeyboardEvent(vk, message, injected=injected))
+            for modifiers, action in [((_VK_LSHIFT,), "caption"), ((), "toggle"),
+                                      ((_VK_LCONTROL,), "toggle"), ((_VK_LMENU,), None),
+                                      ((_VK_LSHIFT, _VK_LCONTROL), None),
+                                      ((_VK_LSHIFT, _VK_LMENU), None)]:
+                self.calls.clear()
+                for vk in (*modifiers, _VK_LWIN):
+                    self.assertFalse(key(vk, _WM_KEYDOWN))
+                self.assertEqual(key(_VK_H, _WM_KEYDOWN), bool(action))
+                for vk in (*modifiers, _VK_LWIN):
+                    self.assertFalse(key(vk, _WM_KEYUP))
+                self.assertEqual(key(_VK_H, _WM_KEYDOWN), bool(action))
+                self.assertEqual(key(_VK_H, _WM_KEYUP), bool(action))
+                self.assertFalse(self.calls)
                 host._dispatch_pending_events()
-
-                self.assertEqual([], self.calls)
-                self.assertEqual(0, self.api.menu_masks)
+                self.assertEqual(self.calls, [action] if action else [])
+            self.assertEqual(self.api.menu_masks, 3)
 
     def test_released_shortcut_events_are_not_taken_over(self):
         host = self.make_host()

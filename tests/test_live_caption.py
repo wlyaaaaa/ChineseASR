@@ -96,7 +96,6 @@ class CaptionTests(unittest.TestCase):
             self.assertNotIn("正文", path.read_text(encoding="utf-8"))
 
     def test_loopback_packets_are_resampled_and_silence_is_not_submitted(self):
-        settings = caption_audio.Session().settings
         for rate in (44100, 192000):
             t = np.arange(rate) / rate
             voice = sum(.03 / h * np.sin(2*np.pi*120*h*t) for h in (1, 2, 3))
@@ -108,12 +107,149 @@ class CaptionTests(unittest.TestCase):
                     if packets:
                         return packets.popleft()
                     stop.set()
-                clips = list(caption_audio.phrases(settings, stop, rate, read, lambda: False))
+                session = caption_audio.Session()
+                clips = [audio for audio, _ in caption_audio.phrases(session, stop, rate, read, lambda: False)]
                 self.assertEqual(len(clips), int(audible))
                 if audible:
                     self.assertLessEqual(len(clips[0]), 32000)
                     self.assertGreaterEqual(len(clips[0]), 16000)
                     self.assertEqual(len(clips[0]) % 320, 0)
+
+    def test_replay_keeps_120_seconds_and_crops_two_second_handles_at_both_ends(self):
+        session, stop = caption_audio.Session(), threading.Event()
+        audio = np.arange(6100 * 320, dtype=np.float32)
+        for frame in audio.reshape(-1, 320):
+            session.record(frame, 1, stop)
+        self.assertEqual(len(session.frames), 6000)
+        now = time.monotonic()
+        session.spans = {now-4: (0, 100), now-3: (90, 150), now-2: (430, 531),
+                         now-1: (6000, 6100), now-121: (1, 250)}
+        self.assertIsNone(session.clip(now-4))
+        self.assertIsNone(session.clip(now-121))
+        np.testing.assert_array_equal(session.clip(now-3), audio[100*320:250*320])
+        np.testing.assert_array_equal(session.clip(now-2), audio[330*320:631*320])
+        np.testing.assert_array_equal(session.clip(now-1), audio[5900*320:])
+        with patch.object(caption_audio.time, "monotonic", return_value=121):
+            session.poll_replay()
+        self.assertFalse(session.frames)
+
+    def test_capture_window_accounts_for_the_quiet_cut_before_the_four_second_limit(self):
+        session, stop = caption_audio.Session(), threading.Event()
+        signal = np.ones((255, 320), np.float32)
+        signal[158] *= .01
+        def read():
+            if not session.pending:
+                return signal.ravel()
+            stop.set()
+        @contextmanager
+        def stream():
+            yield "speaker", 16000, 1, read, lambda: False
+        with patch.object(caption_audio, "loopback", stream), patch(
+                "zh_asr.dictation.VoiceActivityDetector.is_speech", return_value=True):
+            session.capture(stop, threading.Event())
+        stamp, audio, *_ = session.pending[0]
+        self.assertEqual(session.spans[stamp], (0, 159))
+        np.testing.assert_array_equal(session.clip(stamp)[:len(audio)], audio)
+
+    def replay_session(self):
+        s = caption_audio.Session()
+        s.stop, s.cancel = threading.Event(), threading.Event()
+        now = time.monotonic()
+        for frame in range(300):
+            s.record(np.full(320, frame, np.float32), now, s.stop)
+        s.spans = {now-2: (0, 50), now-1: (200, 300)}
+        return s
+
+    def test_pause_and_close_stop_output_and_drop_audio_even_with_late_writes(self):
+        for action in ("pause", "close"):
+            s, sd = self.replay_session(), Mock()
+            stamp = next(iter(s.spans))
+            with patch.dict("sys.modules", sounddevice=sd):
+                s.replay(stamp)
+                getattr(s, action)()
+                s.record(np.ones(320, np.float32), time.monotonic(), s.stop)
+            self.assertFalse(s.frames)
+            self.assertIsNone(s.clip(stamp))
+            self.assertIsNone(s.playing)
+            sd.get_stream.return_value.abort.assert_called_once()
+            sd.get_stream.return_value.close.assert_called_once()
+
+    def test_playback_device_failure_does_not_leave_capture_muted(self):
+        s, sd = self.replay_session(), Mock()
+        sd.play.side_effect = OSError("output disconnected")
+        with patch.dict("sys.modules", sounddevice=sd):
+            s.replay(next(iter(s.spans)))
+        self.assertIsNone(s.playing)
+        self.assertLessEqual(s.muted_until, time.monotonic() + .3)
+
+    def test_replay_discards_mixer_packets_and_reopens_only_after_tail_guard(self):
+        s, sd = self.replay_session(), Mock()
+        stamp = next(iter(s.spans))
+        clock = Mock()
+        now = time.monotonic()
+        clock.monotonic.side_effect = lambda: now
+        @contextmanager
+        def stream():
+            self.assertGreaterEqual(now, ended + .3)
+            s.stop.set()
+            yield "speaker", 16000, 1, Mock(), lambda: False
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+        packets = deque([np.ones(16000, np.float32), np.zeros(16000, np.float32)])
+        def read():
+            if not packets:
+                s.stop.set()
+                return
+            if len(packets) == 2:
+                s.replay(stamp)
+            return packets.popleft()
+        with patch.dict("sys.modules", sounddevice=sd), patch.object(caption_audio, "time", clock), \
+                patch.object(caption_audio, "loopback", stream), patch.object(s.stop, "wait", wait):
+            self.assertFalse(list(caption_audio.phrases(s, s.stop, 16000, read, lambda: False)))
+            self.assertEqual(len(s.frames), 300)
+            self.assertFalse(s.stop.is_set())
+            now += 5
+            ended = now
+            sd.get_stream.return_value.active = False
+            self.assertIsNone(s.poll_replay())
+            s.capture(s.stop, s.cancel)
+            self.assertLess(now, ended + .33)
+            self.assertFalse(s.pending)
+
+    def test_click_switch_stop_and_auto_finish_update_only_the_active_row(self):
+        panel, sd = self.panel(), Mock()
+        panel.session = s = self.replay_session()
+        first, second = s.spans
+        panel.history.extend([(first, "甲"), (second, "乙")])
+        panel.body, panel.highlight, panel.follow = Mock(), Mock(), True
+        panel.replay_view = None
+        panel.size, panel.font = 21, Mock()
+        panel.body.winfo_height.return_value = 72
+        panel.body.winfo_width.return_value = 648
+        panel.body.winfo_y.return_value = 58
+        panel.body.index.side_effect = lambda index: "1.0" if int(index.split(",")[1]) < 36 else "2.0"
+        panel.body.dlineinfo.side_effect = lambda i: (0, 0 if i == "1.0" else 36, 20, 36, 26)
+        panel.body.get.side_effect = lambda i, _: "甲" if i == "1.0" else "乙"
+        panel.highlight.bbox.return_value = (8, 0, 30, 30)
+        with patch.dict("sys.modules", sounddevice=sd):
+            panel.listen(SimpleNamespace(widget=panel.body, y=1))
+            self.assertEqual(s.playing, first)
+            panel.body.config.assert_called_with(cursor="hand2")
+            panel.highlight.place.assert_called_with(x=24, y=58, width=664, height=36)
+            panel.listen(SimpleNamespace(widget=panel.body, y=40))
+            self.assertEqual(s.playing, second)
+            np.testing.assert_array_equal(sd.play.call_args.args[0], s.clip(second))
+            self.assertEqual(sd.play.call_args.args[1], 16000)
+            panel.highlight.place.assert_called_with(x=24, y=94, width=664, height=36)
+            panel.listen(SimpleNamespace(widget=panel.highlight))
+            self.assertIsNone(s.playing)
+            panel.highlight.place_forget.assert_called_once()
+            panel.listen(SimpleNamespace(widget=panel.body, y=1))
+            sd.get_stream.return_value.active = False
+            panel.draw_replay()
+            self.assertIsNone(s.playing)
+            self.assertEqual(panel.highlight.place_forget.call_count, 2)
 
     def test_endpoint_switch_closes_previous_stream_and_reopens(self):
         session = caption_audio.Session()
@@ -153,7 +289,7 @@ class CaptionTests(unittest.TestCase):
             finally:
                 closed.set()
         def one(settings, stop, *args):
-            yield np.ones(16000, np.float32)
+            yield np.ones(16000, np.float32), 0
             stop.wait(3)
         panel = self.panel()
         with patch.object(caption_audio, "loopback", stream), patch.object(caption_audio, "phrases", one), \

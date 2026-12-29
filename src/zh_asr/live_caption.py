@@ -77,6 +77,11 @@ class CaptionWindow:
         self.body.configure(font=self.font)
         self.body.bindtags((str(self.body), str(root)))
         self.body.tag_configure("old", foreground="#777C85")
+        self.body.bind("<Motion>", self.point)
+        self.body.bind("<Button-1>", self.listen)
+        self.highlight = tk.Canvas(root, bg=BODY, highlightthickness=0, cursor="hand2")
+        self.highlight.bind("<Button-1>", self.listen)
+        self.replay_view = None
         self.tip = tk.Label(root, font=(FONT, -14), bg="white", fg=INK, padx=9, pady=4)
         self.actions = {"A-": lambda: self.zoom(-2), "A+": lambda: self.zoom(2),
                         "pin": self.pin, "pause": self.toggle, "copy": self.copy, "close": self.close}
@@ -216,6 +221,70 @@ class CaptionWindow:
     def scroll(self, e):
         self.body.yview_scroll(-1 if e.delta > 0 else 1, "units")
         self.follow = self.body.yview()[1] >= .9999
+        self.draw_replay()
+
+    def point(self, event):
+        index = self.body.index(f"@0,{event.y}")
+        info = self.body.dlineinfo(index)
+        row = int(index.split(".")[0]) - 1
+        if info and event.y < info[1] + info[3] and row < len(self.history):
+            stamp = self.history[row][0]
+            if self.session.available(stamp):
+                self.body.config(cursor="hand2")
+                return stamp
+        self.body.config(cursor="arrow")
+
+    def listen(self, event):
+        stamp = self.session.playing if event.widget == self.highlight else self.point(event)
+        if stamp is not None:
+            self.session.replay(stamp)
+            self.draw_replay()
+
+    def draw_replay(self):
+        c, seconds = self.highlight, self.session.poll_replay()
+        if seconds is None:
+            if c.winfo_manager():
+                c.place_forget()
+                if self.follow:
+                    self.bottom()
+            return
+        # Read the visible display lines so wrapping, scrolling and zoom stay unchanged.
+        y, lines = 0, []
+        while y < self.body.winfo_height():
+            index = self.body.index(f"@0,{y}")
+            info = self.body.dlineinfo(index)
+            if not info or info[1] + info[3] <= y:
+                break
+            y = info[1] + info[3]
+            row = int(index.split(".")[0]) - 1
+            if row < len(self.history) and self.history[row][0] == self.session.playing:
+                text = self.body.get(index, f"{index} +1 display lines").partition("\n")[0]
+                lines.append((info[1], info[3], text))
+        if not lines:
+            c.place_forget()
+            return
+        top = lines[0][0]
+        w, h = self.body.winfo_width()+16, lines[-1][0]+lines[-1][1]-top
+        view = (lines, w, self.size, seconds)
+        if self.replay_view == view and c.winfo_manager():
+            return
+        self.replay_view = view
+        c.place(x=24, y=self.body.winfo_y()+top, width=w, height=h)
+        c.delete("all")
+        c.create_polygon(0, 8, 0, 0, 8, 0, w-8, 0, w, 0, w, 8, w, h-8,
+                         w, h, w-8, h, 8, h, 0, h, 0, h-8, fill="#EAF7F0", smooth=True)
+        for i, (y, height, text) in enumerate(lines):
+            mid = y-top+height//2
+            size = self.size
+            item = c.create_text(8, mid, text=text, anchor="w", font=self.font, fill=INK)
+            if i == len(lines)-1:
+                while size > 9 and c.bbox(item)[2] > w-123:
+                    size -= 1
+                    c.itemconfigure(item, font=(FONT, -size))
+                c.create_line(w-105, mid, w-21, mid, width=24, capstyle="round", fill=GREEN)
+                c.create_rectangle(w-108, mid-4, w-100, mid+4, fill="white", outline="")
+                c.create_text(w-95, mid, anchor="w", text=f"停止回听 0:{seconds:02}",
+                              font=(FONT, -13), fill="white")
 
     def _drain_results(self):
         while self.session.results:
@@ -267,10 +336,11 @@ class CaptionWindow:
                                  "old" if i < len(self.history)-2 else "")
             if status and (not self.history or self.running):
                 self.body.insert("end", ("\n" if self.history else "") + status, "old")
-            if self.follow:
+            if self.follow and self.session.playing is None:
                 self.bottom()
             else:
                 self.body.yview(f"{max(1, int(row)-removed)}.{column}")
+        self.draw_replay()
         self.root.after(80, self.tick)
 
     def close(self):
