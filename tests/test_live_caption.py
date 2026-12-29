@@ -1,6 +1,6 @@
 from collections import deque
 from contextlib import contextmanager
-from io import BytesIO
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,6 @@ import numpy as np
 from zh_asr import caption_audio, live_caption as live
 from zh_asr.dictation import DictationSettings, QwenDictationEngine
 from zh_asr.dictation_windows import WindowsHost, _DisplayMonitor
-from zh_asr.gpu_broker import GpuBrokerConflict
 
 
 class CaptionTests(unittest.TestCase):
@@ -54,13 +53,10 @@ class CaptionTests(unittest.TestCase):
             self.assertEqual(len(s.pending), 1)
             self.assertIn(12.6, s.spans)
 
-    def test_draft_replaced_then_finalized_once_and_gpu_yields_to_silence_mic_and_broker(self):
-        s, engine, api = caption_audio.Session(), Mock(is_ready=True), Mock(available=True)
+    def test_draft_replaced_then_finalized_once_even_during_dictation(self):
+        s, engine = caption_audio.Session(), Mock(is_ready=True)
         s.capture = lambda *_: None
         engine.transcribe_ready.side_effect = lambda audio, **_: audio
-        mic, broker = threading.Event(), threading.Event()
-        api.named_mutex_exists.side_effect = lambda _: mic.is_set()
-        api.event_is_signaled.return_value = False
 
         def wait(predicate):
             end = time.monotonic() + 3
@@ -69,12 +65,11 @@ class CaptionTests(unittest.TestCase):
             self.assertTrue(predicate())
 
         def send(text, final):
-            s.last_voice = time.monotonic()
             s.submit(text, 0, final, s.stop, s.cancel)
 
         with patch.object(caption_audio, "ProcessDictationEngine", return_value=engine), \
-                patch.object(caption_audio, "_WinApi", return_value=api), \
-                patch.object(caption_audio, "broker_waiting", side_effect=broker.is_set):
+                patch("zh_asr.dictation_windows._WinApi.named_mutex_exists", return_value=True) as busy, \
+                patch("urllib.request.urlopen") as request:
             try:
                 s.start()
                 for draft in ["今天", "今天天气"]:
@@ -87,39 +82,63 @@ class CaptionTests(unittest.TestCase):
                     self.assertFalse(s.preview)
                 self.assertEqual([text for _, text in s.results], ["今天天气好", "明天呢"])
                 engine.park.assert_not_called()
-                s.last_voice -= 5
-                wait(lambda: engine.park.call_count == 1)
-                for i, demand in enumerate([mic, broker], 2):
-                    send("又有声音", False)
-                    wait(lambda: s.preview == "又有声音")
-                    demand.set()
-                    wait(lambda: engine.park.call_count == i)
-                    demand.clear()
+                busy.assert_not_called()
+                request.assert_not_called()
             finally:
                 s.close()
                 s.worker.join(3)
             engine.dispose.assert_called_once()
 
-    def test_broker_yields_to_ollama_but_not_concurrent_ocr(self):
-        with patch.object(caption_audio.urllib.request, "urlopen") as get:
-            for pending in (0, 1):
-                data = {"ok": True, "leases": [{"owner": "localocr"}], "waiting_ollama_requests": pending}
-                get.return_value = BytesIO(json.dumps(data).encode())
-                self.assertEqual(caption_audio.broker_waiting(), bool(pending))
+    def test_cpu_caption_worker_decodes_separate_streams_without_torch_or_gpu_lease(self):
+        sherpa = Mock()
+        build = sherpa.OfflineRecognizer.from_sense_voice
+        model = build.return_value
+        first, second = Mock(), Mock()
+        model.create_stream.side_effect = [first, second]
+        first.result.text, second.result.text = "開會時間是9點。", "聽寫"
+        audio = np.zeros(9600, np.float32)
+        with patch.dict("sys.modules", sherpa_onnx=sherpa, torch=None, funasr=None), \
+                patch("zh_asr.gpu_broker.GpuBrokerLease.__enter__") as lease, \
+                patch.object(Path, "is_file", return_value=True):
+            engine = caption_audio.CaptionEngine(caption_audio.Session().settings)
+            engine.load(desktop=True)
+            engine.activate()
+            self.assertEqual(engine.transcribe(audio), "开会时间是9点。")
+            engine.park()
+            self.assertEqual(engine.transcribe(audio), "听写")
+            engine.dispose()
+            engine.dispose()
+        lease.assert_not_called()
+        self.assertIsNone(engine.wrapper)
+        build.assert_called_once_with(model=str(caption_audio.MODEL_DIR / "model.int8.onnx"),
+                                      tokens=str(caption_audio.MODEL_DIR / "tokens.txt"),
+                                      provider="cpu", num_threads=4, language="auto", use_itn=True)
+        for stream in (first, second):
+            stream.accept_waveform.assert_called_once_with(16000, audio)
+            model.decode_stream.assert_any_call(stream)
 
-    @patch.object(caption_audio, "_WinApi", lambda: SimpleNamespace(available=False))
-    def test_failed_park_does_not_retry_delivered_text(self):
+    def test_missing_caption_files_give_a_repair_command_before_native_load(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(caption_audio, "MODEL_DIR", Path(directory)), \
+                patch.dict("sys.modules", sherpa_onnx=None):
+            engine = caption_audio.CaptionEngine(caption_audio.Session().settings)
+            for name in ("tokens.txt", "model.int8.onnx"):
+                path = Path(directory) / name
+                path.touch()
+                with self.assertRaisesRegex(FileNotFoundError, "download-models.*caption"):
+                    engine.load()
+                path.unlink()
+
+    def test_idle_unload_does_not_retry_delivered_text_and_next_phrase_reloads(self):
         s, engine = caption_audio.Session(), Mock(is_ready=True)
+        s.settings = replace(s.settings, idle_unload_seconds=.1)
         engine.transcribe_ready.return_value = "已完成"
-        engine.park.side_effect = TimeoutError
         engine.dispose.side_effect = lambda: setattr(engine, "is_ready", False)
         engine.load.side_effect = lambda: setattr(engine, "is_ready", True)
         def capture(stop, cancel):
             s.submit("已完成", 0, True, stop, cancel)
         s.capture = capture
-        with patch.object(caption_audio, "ProcessDictationEngine", return_value=engine), \
-                patch.object(caption_audio, "broker_waiting", return_value=False), \
-                self.assertLogs(level="ERROR"):
+        with patch.object(caption_audio, "ProcessDictationEngine", return_value=engine):
             try:
                 s.start()
                 end = time.monotonic() + 3
@@ -128,9 +147,7 @@ class CaptionTests(unittest.TestCase):
                 engine.dispose.assert_called_once()
                 engine.transcribe_ready.assert_called_once()
                 self.assertEqual([x[1] for x in s.results], ["已完成"])
-                s.last_voice = time.monotonic()
                 engine.transcribe_ready.return_value = "下一句"
-                engine.park.side_effect = None
                 s.submit("下一句", 0, True, s.stop, s.cancel)
                 while len(s.results) < 2 and time.monotonic() < end:
                     time.sleep(.01)
@@ -398,13 +415,9 @@ class CaptionTests(unittest.TestCase):
         self.assertEqual(opened, [0, 1])
         self.assertEqual(closed, opened)
 
-    @patch.object(caption_audio, "_WinApi", lambda: SimpleNamespace(available=False))
-    @patch.object(caption_audio, "broker_waiting", lambda: False)
     def test_pause_discards_inflight_and_releases_stream_and_worker_then_resume(self):
         closed, in_flight, finish = threading.Event(), threading.Event(), threading.Event()
         engine = Mock()
-        parked = threading.Event()
-        engine.park.side_effect = parked.set
         def recognize(_, **kwargs):
             in_flight.set()
             finish.wait(3)
@@ -417,7 +430,6 @@ class CaptionTests(unittest.TestCase):
             finally:
                 closed.set()
         def one(settings, stop, *args):
-            settings.last_voice = time.monotonic()
             yield np.ones(16000, np.float32), 0, True
             stop.wait(3)
         panel = self.panel()
@@ -434,10 +446,9 @@ class CaptionTests(unittest.TestCase):
                 panel.root.clipboard_append.assert_called_once_with("已完成")
                 self.assertTrue(closed.wait(1))
                 self.assertFalse(panel.session.results)
-                engine.transcribe_ready.side_effect = [GpuBrokerConflict("dictation active"), "本轮"]
+                engine.transcribe_ready.side_effect = ["本轮"]
                 panel.toggle()
                 finish.set()
-                self.assertTrue(parked.wait(1))
                 deadline = time.monotonic() + 3
                 while not panel.session.results and time.monotonic() < deadline:
                     time.sleep(.01)
@@ -449,17 +460,16 @@ class CaptionTests(unittest.TestCase):
                 panel.session.close()
                 panel.session.worker.join(3)
             factory.assert_called_once()
-            self.assertEqual(engine.park.call_count, 2)
+            engine.park.assert_not_called()
             engine.dispose.assert_called_once()
 
     def test_caption_model_does_not_override_dictation_settings(self):
+        settings = caption_audio.Session().settings
+        self.assertEqual((settings.engine, settings.language, settings.max_chunk_sec), ("sensevoice", "auto", 3.5))
         with patch("zh_asr.adapters.get_adapter") as adapter, patch("zh_asr.pipeline.prepare_model_env"):
-            caption_audio.CaptionEngine(caption_audio.Session().settings).load()
-            spec = adapter.return_value.build_model.call_args.args[0]
-            self.assertEqual((spec.name, spec.language, spec.vad_model, spec.punc_model),
-                             ("sensevoice", "auto", None, None))
             QwenDictationEngine(DictationSettings.load()).load()
-            self.assertEqual(adapter.return_value.build_model.call_args.args[0].language, "Chinese")
+            spec = adapter.return_value.build_model.call_args.args[0]
+            self.assertEqual((spec.name, spec.language), ("qwen3-asr-1.7b", "Chinese"))
         self.assertEqual(DictationSettings.load().idle_unload_seconds, 1200)
 
     @unittest.skipUnless(os.name == "nt", "Windows tray")

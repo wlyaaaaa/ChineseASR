@@ -1,76 +1,60 @@
 """In-memory loopback, rolling SenseVoice recognition and sentence replay."""
 from collections import deque
 from dataclasses import replace
-from functools import partial
-from http.client import HTTPException
 from itertools import islice, repeat
-import json
 import logging
-import os
-import subprocess
 import threading
 import time
-import urllib.request
 
 import numpy as np
 
-from .dictation import DesktopEngine, DictationSettings, PauseSegmenter
-from .dictation_windows import DICTATION_BUSY, _WinApi
+from .config import project_root
+from .dictation import DictationSettings, PauseSegmenter
 from .dictation_worker import DictationWorkerCancelled, ProcessDictationEngine, _engine_main
-from .gpu_broker import CAPTION_YIELD, GpuBrokerConflict
+from .text_normalizer import to_simplified
 from .wasapi_loopback import loopback
 
 MAX_LAG = 2.5
-PARK_AFTER = 4.5
+MODEL_DIR = project_root() / "models" / "sherpa-onnx" / "sense-voice-zh-en-ja-ko-yue-2024-07-17"
 
 
 def _caption_worker(connection, settings):
-    if os.name == "nt":
-        # FunASR probes ffmpeg on import. Keep console helpers in this worker hidden.
-        subprocess.check_output = partial(subprocess.check_output, creationflags=subprocess.CREATE_NO_WINDOW)
     _engine_main(connection, settings, engine_type=CaptionEngine)
 
 
-class CaptionEngine(DesktopEngine):
-    caption = True
+class CaptionEngine:
+    """CPU-only worker. DesktopEngine's GPU lifecycle also imports torch on exit."""
 
-    @property
-    def network(self):
-        return self.wrapper.model
+    def __init__(self, settings):
+        self.sample_rate = settings.sample_rate
+        self.wrapper = None
 
     def load(self, *, desktop=False):
         if self.wrapper is not None:
             return
-        from .adapters import get_adapter
-        from .config import get_engine_spec, load_model_config
-        from .pipeline import prepare_model_env
-        config = load_model_config()
-        # Loopback is already segmented. SenseVoice supplies its own punctuation.
-        spec = replace(get_engine_spec(self.settings.engine, config), vad_model=None, punc_model=None)
-        self.wrapper = get_adapter(spec.adapter).build_model(
-            spec, "cpu", prepare_model_env(), config.model_aliases)
+        model, tokens = MODEL_DIR / "model.int8.onnx", MODEL_DIR / "tokens.txt"
+        if not model.is_file() or not tokens.is_file():
+            raise FileNotFoundError("缺少字幕模型，请运行 scripts/download-models.ps1 -Engine caption")
+        from sherpa_onnx import OfflineRecognizer
+        self.wrapper = OfflineRecognizer.from_sense_voice(
+            model=str(model), tokens=str(tokens), provider="cpu", num_threads=4,
+            language="auto", use_itn=True)
+
+    def activate(self):
+        self.load()
+
+    def park(self):
+        """Weights are already in RAM."""
 
     def transcribe(self, audio):
-        import torch
-        from .result_writer import extract_text
-        from .text_normalizer import to_simplified
-        self.activate()
-        with torch.inference_mode():
-            results = self.wrapper.generate(input=audio, device="cuda:0", language="auto",
-                                            use_itn=True, disable_pbar=True)
-        self.lease.raise_if_lost()
-        return to_simplified(extract_text(results))
+        self.load()
+        stream = self.wrapper.create_stream()
+        stream.accept_waveform(self.sample_rate, audio)
+        self.wrapper.decode_stream(stream)
+        return to_simplified(stream.result.text)
 
-
-def broker_waiting():
-    base = os.environ.get("LOCAL_GPU_BROKER_URL") or "http://127.0.0.1:32100"
-    try:
-        with urllib.request.urlopen(base.rstrip("/") + "/_gpu_broker/status", timeout=.2) as response:
-            state = json.load(response)
-        return bool(state.get("waiting_ollama_requests") or state.get("ollama_session")
-                    or state.get("active_ollama_requests"))
-    except (OSError, ValueError, HTTPException):
-        return True
+    def dispose(self):
+        self.wrapper = None
 
 
 def phrases(session, stop, rate, read, changed):
@@ -88,8 +72,6 @@ def phrases(session, stop, rate, read, changed):
         frame = soxr.resample(block, rate, 16000) if rate != 16000 else block.copy()
         session.record(frame, last_packet, stop)
         completed = segmenter.feed(frame)
-        if segmenter.speech_flags and segmenter.speech_flags[-1]:
-            session.last_voice = last_packet
         elapsed = elapsed + 1 if segmenter.blocks and not completed else 0
         for audio in completed:
             # A quiet cut can leave up to a second for the next phrase.
@@ -140,7 +122,7 @@ class Session:
         self._result_lock = threading.Lock()
         self.worker = threading.Thread(target=self.recognize)
         self.pending = deque()
-        self.last_voice, self.preview = 0, ""
+        self.preview = ""
         self.loading_since = None
         self.frames = deque(maxlen=120 * 50)
         self.end, self.last_packet, self.spans = 0, None, {}
@@ -239,7 +221,7 @@ class Session:
             self.preview = ""
             self.end, self.last_packet = 0, None
         self.stop_replay()
-        # Give an in-flight phrase time to park and return the lease normally.
+        # Let an in-flight decode finish before cancelling a stuck worker.
         timer = threading.Timer(1.5, self.cancel.set)
         timer.daemon = True
         timer.start()
@@ -285,45 +267,18 @@ class Session:
             self.preview = ""
 
     def recognize(self):
-        api = _WinApi()
         engine = ProcessDictationEngine(self.settings, desktop=True, cancel_event=self.quit,
                                          worker_target=_caption_worker)
-        resident = None
-        yield_event = 0
-        last = checked = time.monotonic()
-        waiting = False
+        last = time.monotonic()
         prepare = not engine.is_ready
+        first_decode = True
         try:
             while not self.quit.is_set():
                 now = time.monotonic()
                 with self._result_lock:
                     self._expire(now)
                     job = self.pending[0] if self.pending else None
-                busy = api.available and api.named_mutex_exists(DICTATION_BUSY)
-                if (resident or waiting) and now - checked >= .25 and not busy and not self.stop.is_set():
-                    waiting = broker_waiting()
-                    checked = now
-                requested = yield_event and api.event_is_signaled(yield_event)
-                if resident and (resident.is_set() or busy or waiting or requested
-                                 or now - self.last_voice >= PARK_AFTER):
-                    try:
-                        engine.park()
-                    except Exception:
-                        logging.exception("Failed to park caption model")
-                        engine.dispose()
-                    resident = None
-                    if yield_event:
-                        api.close_handle(yield_event)
-                    yield_event = 0
-                    if requested:
-                        self.quit.wait(.4)  # give the waiting ASR caller the next acquire
-                    continue
-                if busy or waiting or self.stop.is_set() or (not job and not prepare):
-                    if busy or waiting:
-                        self.model_status = "听写中，等待识别…" if busy else "等待识别…"
-                        self.preview = ""
-                    elif not job:
-                        self.model_status = ""
+                if self.stop.is_set() or (not job and not prepare):
                     if engine.is_ready and now - last >= self.settings.idle_unload_seconds:
                         engine.dispose()
                     self.quit.wait(.04)
@@ -335,11 +290,12 @@ class Session:
                     engine.cancel_event = self.quit
                     try:
                         engine.load()
+                        first_decode = True
                         last = time.monotonic()
                     except DictationWorkerCancelled:
                         break
                     except Exception:
-                        self.model_status = "字幕模型加载失败，等待重试…"
+                        self.model_status = "无法加载字幕，请检查 sherpa-onnx 和字幕模型文件"
                         logging.exception("Caption model failed to load")
                         self.quit.wait(2)
                     finally:
@@ -350,16 +306,10 @@ class Session:
                     continue
                 try:
                     engine.cancel_event = cancel
-                    if not resident:
+                    if first_decode:
                         self.model_status = "正在识别…"
-                        if api.available:
-                            yield_event = api.create_quit_event(CAPTION_YIELD)
+                        first_decode = False
                     text = engine.transcribe_ready(audio, timeout=10)
-                    resident = stop
-                except GpuBrokerConflict:
-                    self.model_status = "等待识别…"
-                    stop.wait(.2)
-                    continue
                 except DictationWorkerCancelled:
                     continue
                 except Exception:
@@ -367,28 +317,19 @@ class Session:
                     logging.exception("Caption recognition failed")
                     stop.wait(1)
                     text = None
-                finally:
-                    if yield_event and not resident:
-                        api.close_handle(yield_event)
-                        yield_event = 0
                 last = time.monotonic()
                 with self._result_lock:
                     if self.pending and self.pending[0] is job:
                         self.pending.popleft()
                     if stop.is_set():
                         continue
+                    if text is not None:
+                        self.model_status = ""
                     if text is None or last - stamp > MAX_LAG:
                         self.preview = ""
                         continue
-                    self.model_status = ""
                     self.preview = "" if final else " ".join(text.splitlines())
                     if final and text:
                         self.results.append((stamp, text))
         finally:
-            try:
-                if resident:
-                    engine.park()
-            finally:
-                if yield_event:
-                    api.close_handle(yield_event)
-                engine.dispose()
+            engine.dispose()

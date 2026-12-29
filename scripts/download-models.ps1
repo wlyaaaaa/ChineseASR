@@ -10,6 +10,36 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Invoke-NoProxy.ps1')
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if ($Engine -eq 'caption' -and -not $ReceiptOnly) {
+  $Model = 'sense-voice-zh-en-ja-ko-yue-2024-07-17'
+  $Dir = Join-Path $Root "models\sherpa-onnx\$Model"
+  $Url = "https://huggingface.co/csukuangfj/sherpa-onnx-$Model/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07"
+  $Hashes = @{
+    'model.int8.onnx' = 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51'
+    'tokens.txt' = 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc'
+  }
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  foreach ($Name in $Hashes.Keys) {
+    $Path = Join-Path $Dir $Name
+    if ((Test-Path -LiteralPath $Path -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Hashes[$Name]) {
+      continue
+    }
+    $Temp = "$Path.$PID.part"
+    try {
+      Invoke-NoProxyCommand -FilePath 'curl.exe' -ArgumentList @('-fsSL', "$Url/$Name", '-o', $Temp)
+      if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $Temp -Algorithm SHA256).Hash -ne $Hashes[$Name]) {
+        throw "Caption model download or SHA-256 verification failed: $Name"
+      }
+      Move-Item -LiteralPath $Temp -Destination $Path -Force
+    } finally {
+      if (Test-Path -LiteralPath $Temp) { Remove-Item -LiteralPath $Temp }
+    }
+  }
+  Write-Host "Caption model verified: $Dir"
+  return
+}
+
 $Python = Join-Path $Root '.venv\Scripts\python.exe'
 if (-not (Test-Path $Python)) {
   throw 'Virtual environment not found. Run scripts\install-torch-cu128-direct.ps1 and scripts\setup-core.ps1 first.'
