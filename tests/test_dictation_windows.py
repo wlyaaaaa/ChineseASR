@@ -152,10 +152,13 @@ class FakeWindowsApi:
         self.wait_calls += 1
         return self.modifiers_released
 
-    def send_unicode_text(self, text: str) -> bool:
-        self.sent_text.append(text)
-        self.sent_targets.append((self.root, self.focus))
-        return self.send_succeeds
+    def prepare_unicode_text(self, text: str):
+        def send():
+            self.sent_text.append(text)
+            self.sent_targets.append((self.root, self.focus))
+            return self.send_succeeds
+
+        return send
 
     def send_menu_mask(self) -> bool:
         self.menu_masks += 1

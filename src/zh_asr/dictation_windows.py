@@ -310,7 +310,7 @@ class _Platform(Protocol):
     def current_process_id(self) -> int: ...
     def get_focus_window(self, foreground: int) -> int: ...
     def wait_for_modifiers_released(self, timeout: float) -> bool: ...
-    def send_unicode_text(self, text: str) -> bool: ...
+    def prepare_unicode_text(self, text: str) -> Callable[[], bool]: ...
     def send_menu_mask(self) -> bool: ...
     def make_window_nonactivating(self, hwnd: int, show: bool = True) -> None: ...
     def list_monitors(self) -> list[_DisplayMonitor]: ...
@@ -617,6 +617,8 @@ class _WinApi:
         if not foreground:
             return 0
         thread_id = self.user32.GetWindowThreadProcessId(_HWND(foreground), None)
+        if not thread_id:
+            return 0  # The window closed. Thread 0 would query a different foreground app.
         info = _GUITHREADINFO()
         info.cbSize = ctypes.sizeof(_GUITHREADINFO)
         if not self.user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
@@ -632,10 +634,8 @@ class _WinApi:
                 return False
             time.sleep(0.01)
 
-    def send_unicode_text(self, text: str) -> bool:
+    def prepare_unicode_text(self, text: str) -> Callable[[], bool]:
         units = _utf16_units(text)
-        if not units:
-            return True
         inputs = (_INPUT * (len(units) * 2))()
         for index, unit in enumerate(units):
             for key_up in (False, True):
@@ -646,8 +646,12 @@ class _WinApi:
                 item.union.ki.dwFlags = _KEYEVENTF_UNICODE | (_KEYEVENTF_KEYUP if key_up else 0)
                 item.union.ki.time = 0
                 item.union.ki.dwExtraInfo = _HOST_INPUT_EXTRA_INFO
-        sent = self.user32.SendInput(len(inputs), inputs, ctypes.sizeof(_INPUT))
-        return int(sent) == len(inputs)
+
+        def send() -> bool:
+            sent = self.user32.SendInput(len(inputs), inputs, ctypes.sizeof(_INPUT))
+            return int(sent) == len(inputs)
+
+        return send
 
     def send_menu_mask(self) -> bool:
         """Mark a consumed Win gesture without producing text or swallowing Win-up."""
@@ -1094,19 +1098,26 @@ class WindowsHost:
             return InsertionResult.INSERTED
         if cancelled is not None and cancelled.is_set():
             return InsertionResult.TEMPORARILY_UNAVAILABLE
+        send = self._api.prepare_unicode_text(text)
         if not self._api.wait_for_modifiers_released(0.5):
             return InsertionResult.TEMPORARILY_UNAVAILABLE
-        # Focus may change during recognition or the modifier wait. Do not reuse
-        # a previous window or bring it forward; SendInput follows current focus.
-        foreground = self._api.get_foreground_window()
-        if not foreground or self._is_own_window(foreground):
-            return InsertionResult.TEMPORARILY_UNAVAILABLE
-        root = self._api.get_root_window(foreground)
-        focus = self._api.get_focus_window(foreground)
-        if not root or not focus or (cancelled is not None and cancelled.is_set()):
-            return InsertionResult.TEMPORARILY_UNAVAILABLE
-        return (InsertionResult.INSERTED if self._api.send_unicode_text(text)
-                else InsertionResult.FAILED)
+        # Focus and foreground are separate reads. Follow a switch (or a switch
+        # back) during those reads, without waiting for a future input position.
+        for _ in range(3):
+            foreground = self._api.get_foreground_window()
+            if not foreground or self._is_own_window(foreground):
+                continue
+            root = self._api.get_root_window(foreground)
+            focus = self._api.get_focus_window(foreground)
+            if not root or not focus or self._is_own_window(focus):
+                continue
+            if (self._api.get_focus_window(foreground) != focus
+                    or self._api.get_foreground_window() != foreground):
+                continue
+            if cancelled is not None and cancelled.is_set():
+                break
+            return InsertionResult.INSERTED if send() else InsertionResult.FAILED
+        return InsertionResult.TEMPORARILY_UNAVAILABLE
 
     def run(self) -> bool:
         """Run the desktop event loop.  Returns ``False`` if no primary host exists."""
