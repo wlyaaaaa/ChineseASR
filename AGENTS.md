@@ -35,7 +35,9 @@
   - 识别结果跟随写入时当前输入位置（含切换前未识完文字）；切窗保持录音不报红，无焦点或修饰键未释放给中性提示、恢复后只输新字不重放旧字，发送失败报错不阻下段（决定：ASRF01～ASRF03）。
   - 登录仅启托盘、首次录音冷启动并同步收音，每段后权重回内存并释显卡租约，空闲 20 分钟（`idle_unload_seconds: 1200`）退模型进程；加载推理须有界恢复，区分加载/GPU 排队/麦克风故障；AICLI 实际跑本地大模型需显卡才经 Broker 让出。
   - 修复只做后台程序检查，不操作本人键鼠/前台体验验收，不安排本人额外测试；已取消前台验收不挂待办（决定：ASRF04、ASRF05）。
-- **实时字幕（`Shift+Win+H` / `zh_asr.live_caption`）**：独立进程用 `sherpa-onnx` 跑本地 `SenseVoiceSmall INT8` CPU（4 线程），不加载 PyTorch、不占显卡租约，可与听写和文件转写并行；音频与文字仅驻内存、不写输入框、关窗退出（见 `docs/dictation-and-live-caption.md`）。
+- **实时字幕**：听写托盘运行时按 `Shift+Win+H` 或右键选「实时字幕」开关，也可直接运行 `.venv\Scripts\pythonw.exe -m zh_asr.live_caption`。首次准备或修复模型用 `scripts\download-models.ps1 -Engine caption`。
+  - 独立进程用 `sherpa-onnx` 跑本地 `SenseVoiceSmall INT8`（4 线程 CPU），不加载 PyTorch、不占显卡租约，可与听写和文件转写并行。音频与文字仅驻内存，不写输入框，关窗退出。
+  - 加载时同步采集电脑播放声音，落后超过 2.5 秒的待识别片段跳过。跳过整段语音时在标题栏短暂提示约多少秒，提示不进入「复制近 3 分钟」正文或点句回听索引（见 `docs/dictation-and-live-caption.md`）。
 
 ## 模型维护、资源调度与公开边界
 

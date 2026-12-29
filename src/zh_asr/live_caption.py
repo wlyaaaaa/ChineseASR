@@ -4,15 +4,12 @@ import ctypes
 import json
 import os
 import time
-import tkinter as tk
-from tkinter.font import Font
 
 if __name__ == "__main__":
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("OMP_NUM_THREADS", "2")
     os.environ.setdefault("MKL_NUM_THREADS", "2")
 
-from .caption_audio import Session
 from .config import project_root
 from .dictation_windows import SingleInstanceGuard, _WinApi
 
@@ -57,6 +54,7 @@ class History(deque):
         return old - len(self)
 
     def copy(self, window):
+        import tkinter as tk
         self.expire(time.monotonic())
         if not self:
             return "暂无字幕"
@@ -68,12 +66,66 @@ class History(deque):
             return "复制失败"
 
 
+class CaptionSwitch:
+    """Publish and retire the owner and its auto-reset close event together."""
+    def __init__(self, api, name=r"Local\ChineseASR.LiveCaption"):
+        self.api, self.name = api, name + ".close"
+        self.owner = SingleInstanceGuard(api, name)
+        self.gate = SingleInstanceGuard(api, name + ".switch")
+        self.event = 0
+
+    def toggle(self):
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if self.gate.acquire():
+                try:
+                    if self.owner.acquire():
+                        self.event = self.api.create_quit_event(self.name)
+                        if not self.event:
+                            error = ctypes.WinError(ctypes.get_last_error())
+                            self.owner.release()
+                            raise error
+                        return True
+                    # An older host may have published only the mutex so far.
+                    if self.api.toggle_caption_event(self.name):
+                        return False
+                finally:
+                    self.gate.release()
+            time.sleep(.01)
+        raise TimeoutError("实时字幕开关未就绪")
+
+    def close(self, *, if_requested=False):
+        if not self.event:
+            return False
+        # Never block the UI. A concurrent press finishes before the next poll.
+        deadline = time.monotonic() + 1
+        while not self.gate.acquire():
+            if if_requested:
+                return False
+            if time.monotonic() >= deadline:
+                raise TimeoutError("实时字幕开关未就绪")
+            time.sleep(.01)
+        try:
+            if if_requested and not self.api.event_is_signaled(self.event):
+                return False
+            self.api.close_handle(self.event)
+            self.event = 0
+            self.owner.release()
+            return True
+        finally:
+            self.gate.release()
+
+
 class CaptionWindow:
-    def __init__(self, api, close_event):
-        self.api, self.close_event = api, close_event
-        self.history, self.session, self.running = History(), Session(), False
+    def __init__(self, api, switch, session):
+        import tkinter as tk
+        from tkinter.font import Font
+        self.api, self.switch = api, switch
+        self.history, self.session, self.running = History(), session, True
         self.pinned = self.follow = True
         self.status = self.hover = self.notice = ""
+        self.skip_notice = ""
+        self.skip_seen = self.skip_until = 0
         self.size_timer = None
         self.tip_timer = self.reset_timer = None
         self.drag = None
@@ -114,6 +166,9 @@ class CaptionWindow:
         self.fit(h)
 
     def run(self):
+        if self.switch.close(if_requested=True):
+            self.root.destroy()
+            return
         self.root.update_idletasks()
         self.api.make_window_nonactivating(self.root.winfo_id(), show=False)
         self.root.deiconify()
@@ -121,7 +176,6 @@ class CaptionWindow:
         hwnd = ctypes.c_void_p(self.api.get_root_window(self.root.winfo_id()))
         # DWMSBT_TRANSIENTWINDOW on Windows 11, tinted surface when unavailable.
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(ctypes.c_int(3)), 4)
-        self.toggle()
         self.tick()
         self.root.mainloop()
 
@@ -148,8 +202,9 @@ class CaptionWindow:
         c.create_rectangle(0, 0, w, 44, fill="#E9EFF9", outline="")
         c.create_line(0, 44, w, 44, fill="#D5DEEB")
         c.create_oval(21, 17, 32, 28, fill=GREEN if self.running else "#9097A0", outline="")
-        title = f"字号 {self.size}" if self.size_timer else "实时字幕"
-        c.create_text(44, 22, text=title, anchor="w", font=(FONT, -17), fill=INK)
+        title = f"字号 {self.size}" if self.size_timer else self.skip_notice or "实时字幕"
+        title_size = min(17, (max(w, MIN_W)-405)//len(title))
+        c.create_text(44, 22, text=title, anchor="w", font=(FONT, -title_size), fill=INK)
         self.centers = dict(zip(self.actions, (w-341, w-296, w-248, w-203, w-117, w-31)))
         for name, x in self.centers.items():
             if name == "copy":
@@ -358,10 +413,28 @@ class CaptionWindow:
         self.running = not self.running
         self.paint()
 
+    def update_skip_notice(self, now):
+        samples = self.session.skipped_samples
+        if samples != self.skip_seen:
+            if not self.skip_notice:
+                self.skip_start = self.skip_seen
+            self.skip_seen = samples
+            seconds = (samples - self.skip_start) / self.session.settings.sample_rate
+            self.skip_notice = f"已跳过约{seconds:.1f}秒语音"
+            self.skip_until = now + 8
+            self.paint()
+        elif self.skip_notice:
+            if self.session.loading_since is not None:
+                self.skip_until = now + 8
+            elif now >= self.skip_until:
+                self.skip_notice = ""
+                self.paint()
+
     def tick(self):
-        if self.api.event_is_signaled(self.close_event):
+        if self.switch.close(if_requested=True):
             self.close()
             return
+        self.update_skip_notice(time.monotonic())
         status, preview = "已暂停", ""
         before = len(self.history)
         if self.running:
@@ -394,6 +467,7 @@ class CaptionWindow:
         self.root.after(80, self.tick)
 
     def close(self):
+        self.switch.close()
         self.session.close()
         try:
             PREFS.parent.mkdir(parents=True, exist_ok=True)
@@ -412,18 +486,23 @@ class CaptionWindow:
 def main():
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     api = _WinApi()
-    name = r"Local\ChineseASR.LiveCaption"
-    guard = SingleInstanceGuard(api, name)
-    if not guard.acquire():
-        api.signal_existing_event(name + ".close")
+    switch = CaptionSwitch(api)
+    if not switch.toggle():
         return
-    event = api.create_quit_event(name + ".close")
     try:
+        from .caption_audio import Session
+        if switch.close(if_requested=True):
+            return
         api.enable_pixel_coordinates()
-        CaptionWindow(api, event).run()
+        session = Session()
+        session.start()  # Load the CPU model and collect audio while Tk starts.
+        try:
+            CaptionWindow(api, switch, session).run()
+        finally:
+            if not session.quit.is_set():
+                session.close()
     finally:
-        api.close_handle(event)
-        guard.release()
+        switch.close()
 
 
 if __name__ == "__main__":

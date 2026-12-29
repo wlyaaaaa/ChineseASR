@@ -21,8 +21,10 @@ from zh_asr.dictation_windows import WindowsHost, _DisplayMonitor
 class CaptionTests(unittest.TestCase):
     def panel(self):
         panel = live.CaptionWindow.__new__(live.CaptionWindow)
+        panel.switch = Mock()
         panel.paint, panel.root, panel.reset_timer = Mock(), Mock(), None
         panel.session, panel.running, panel.history = caption_audio.Session(), False, live.History()
+        panel.skip_notice, panel.skip_seen, panel.skip_until = "", 0, 0
         return panel
 
     def test_copy_before_next_tick_includes_pending_lines_by_capture_time_once(self):
@@ -52,6 +54,74 @@ class CaptionTests(unittest.TestCase):
             s.submit(audio, 0, True, stop, cancel)
             self.assertEqual(len(s.pending), 1)
             self.assertIn(12.6, s.spans)
+
+    def test_expired_speech_is_reported_once_outside_copy_and_replay(self):
+        panel = self.panel()
+        panel.running = True
+        s = panel.session
+        s.stop, s.cancel, s.results = threading.Event(), threading.Event(), deque()
+        audio = np.ones(16000, np.float32)
+        engine = Mock(is_ready=False)
+        def submit(samples, final=True):
+            s.submit(samples, 0, final, s.stop, s.cancel)
+        def load():
+            now.return_value = 9.31
+            engine.is_ready = True
+            submit(audio)
+        def decode(*args, **kwargs):
+            now.return_value += 3
+            s.quit.set()
+            return "太迟"
+        engine.load.side_effect, engine.transcribe_ready.side_effect = load, decode
+        with patch.object(caption_audio.time, "monotonic", return_value=-3) as now, \
+                patch.object(caption_audio, "ProcessDictationEngine", return_value=engine):
+            submit(audio, False)
+            now.return_value = 0
+            s._expire(0)
+            submit(np.zeros_like(audio))
+            now.return_value = 1
+            submit(np.pad(audio, (3200, 5760)))
+            s.recognize()
+            engine.transcribe_ready.assert_called_once()
+            self.assertFalse(s.spans)
+            self.assertFalse(s.results)
+            panel.update_skip_notice(13)
+            self.assertIn("跳过", panel.skip_notice)
+            self.assertIn("2.0秒", panel.skip_notice)
+            s.results.append((13, "新一句"))
+            panel.copy()
+            panel.root.clipboard_append.assert_called_once_with("新一句")
+            self.assertEqual(list(panel.history), [(13, "新一句")])
+            panel.update_skip_notice(22)
+            self.assertFalse(panel.skip_notice)
+
+    @unittest.skipUnless(os.name == "nt", "Windows named events")
+    def test_toggle_waits_for_close_event_after_mutex(self):
+        api, name = live._WinApi(), rf"Local\CaptionTest.{os.getpid()}"
+        host = live.CaptionSwitch(api, name)
+        self.assertTrue(host.owner.acquire())
+        self.addCleanup(host.owner.release)
+        self.addCleanup(host.close)
+        def publish(_):
+            host.event = api.create_quit_event(host.name)
+        with patch.object(live.time, "sleep", side_effect=publish) as wait:
+            self.assertFalse(live.CaptionSwitch(api, name).toggle())
+        wait.assert_called_once()
+        self.assertTrue(host.close(if_requested=True))
+
+    @unittest.skipUnless(os.name == "nt", "Windows named events")
+    def test_two_toggles_before_poll_cancel_and_next_press_can_reopen(self):
+        api, name = live._WinApi(), rf"Local\CaptionTest.{os.getpid()}"
+        host = live.CaptionSwitch(api, name)
+        self.addCleanup(host.close)
+        self.assertTrue(host.toggle())
+        for _ in range(2):
+            self.assertFalse(live.CaptionSwitch(api, name).toggle())
+        self.assertFalse(host.close(if_requested=True))
+        self.assertFalse(live.CaptionSwitch(api, name).toggle())
+        self.assertTrue(host.close(if_requested=True))
+        self.assertTrue(host.toggle())
+        self.assertFalse(host.close(if_requested=True))
 
     def test_draft_replaced_then_finalized_once_even_during_dictation(self):
         s, engine = caption_audio.Session(), Mock(is_ready=True)
@@ -175,14 +245,15 @@ class CaptionTests(unittest.TestCase):
         secondary = _DisplayMonitor("b", "second", -1600, 0, 1600, 900)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "window.json"
-            panel = live.CaptionWindow.__new__(live.CaptionWindow)
-            panel.session, panel.root, panel.size = Mock(), Mock(), 23
+            panel = self.panel()
+            panel.session, panel.size = Mock(), 23
             panel.defaults = live.defaults(screen)
             panel.geometry = lambda: (-940, 50, 800, 260)
             panel.history = live.History([(120, "正文")])
             with patch.object(live, "PREFS", path):
                 panel.close()
             panel.session.close.assert_called_once()
+            panel.switch.close.assert_called_once()
             self.assertEqual(live.placement(path, [screen, secondary]), (-940, 50, 800, 260, 23))
             self.assertEqual(live.placement(path, [screen]), (560, 684, 800, 260, 23))
             self.assertNotIn("正文", path.read_text(encoding="utf-8"))

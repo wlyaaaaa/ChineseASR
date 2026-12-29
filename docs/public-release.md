@@ -25,8 +25,6 @@ These directories may contain model weights, generated transcripts, private audi
 
 ## Publication Checklist
 
-Before pushing:
-
 1. Run unit tests:
 
    ```powershell
@@ -36,7 +34,7 @@ Before pushing:
 2. Run a source-only secret/path scan over tracked files.
 3. Confirm `git status --ignored=matching` shows large runtime directories as ignored.
 4. Push only tracked source/documentation files.
-5. Update `E:\GitHub总索引` with the public repository URL and push record.
+5. Verify the pushed commit on the repository's default branch.
 
 ## Current Public Boundary
 

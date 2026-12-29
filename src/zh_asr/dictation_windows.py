@@ -450,6 +450,16 @@ class _WinApi:
         finally:
             self.close_handle(handle)
 
+    def toggle_caption_event(self, name: str) -> bool:
+        # CaptionSwitch serializes this read/reset or set with the window's poll.
+        handle = _handle_value(self.kernel32.OpenEventW(_SYNCHRONIZE | _EVENT_MODIFY_STATE, False, name))
+        if not handle:
+            return False
+        try:
+            return self.event_is_signaled(handle) or bool(self.kernel32.SetEvent(_HANDLE(handle)))
+        finally:
+            self.close_handle(handle)
+
     def named_mutex_exists(self, name: str) -> bool:
         handle = _handle_value(self.kernel32.OpenMutexW(_SYNCHRONIZE, False, name))
         if not handle:

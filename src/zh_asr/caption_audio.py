@@ -123,6 +123,7 @@ class Session:
         self.worker = threading.Thread(target=self.recognize)
         self.pending = deque()
         self.preview = ""
+        self.skipped_samples = 0
         self.loading_since = None
         self.frames = deque(maxlen=120 * 50)
         self.end, self.last_packet, self.spans = 0, None, {}
@@ -207,9 +208,9 @@ class Session:
         self.stop, self.cancel = threading.Event(), threading.Event()
         self.results = deque()
         self.audio_status, self.model_status = "正在连接播放设备…", ""
-        threading.Thread(target=self.capture, args=(self.stop, self.cancel), daemon=True).start()
         if not self.worker.is_alive():
             self.worker.start()
+        threading.Thread(target=self.capture, args=(self.stop, self.cancel), daemon=True).start()
 
     def pause(self):
         # Seal the queue before the window takes its final batch.
@@ -263,7 +264,13 @@ class Session:
 
     def _expire(self, now):
         while self.pending and now - self.pending[0][0] > MAX_LAG:
-            self.pending.popleft()
+            stamp, audio, _, _, final = self.pending.popleft()
+            # Only VAD-confirmed phrases are lost. Drafts overlap their final.
+            if final:
+                self.spans.pop(stamp, None)
+                audible = np.flatnonzero(audio)  # Exclude silent padding at both ends.
+                if audible.size:
+                    self.skipped_samples += int(audible[-1] - audible[0]) + 1
             self.preview = ""
 
     def recognize(self):
@@ -317,8 +324,10 @@ class Session:
                     logging.exception("Caption recognition failed")
                     stop.wait(1)
                     text = None
-                last = time.monotonic()
                 with self._result_lock:
+                    last = time.monotonic()
+                    # An in-flight final may also have expired in submit().
+                    self._expire(last)
                     if self.pending and self.pending[0] is job:
                         self.pending.popleft()
                     if stop.is_set():
