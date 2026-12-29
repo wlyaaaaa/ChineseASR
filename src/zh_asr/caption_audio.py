@@ -10,24 +10,25 @@ import numpy as np
 
 from .config import project_root
 from .dictation import DictationSettings, PauseSegmenter
-from .dictation_worker import DictationWorkerCancelled, ProcessDictationEngine, _engine_main
 from .text_normalizer import to_simplified
 from .wasapi_loopback import loopback
 
 MAX_LAG = 2.5
+DRAFT_CADENCE_FRAMES = 20  # 400 ms at 20 ms/frame
+MUTED_STATUS = "系统已静音"
 MODEL_DIR = project_root() / "models" / "sherpa-onnx" / "sense-voice-zh-en-ja-ko-yue-2024-07-17"
 
 
-def _caption_worker(connection, settings):
-    _engine_main(connection, settings, engine_type=CaptionEngine)
-
-
 class CaptionEngine:
-    """CPU-only worker. DesktopEngine's GPU lifecycle also imports torch on exit."""
+    """In-process CPU-only recognizer (no torch, no GPU lease, no 3rd-process spawn)."""
 
     def __init__(self, settings):
         self.sample_rate = settings.sample_rate
         self.wrapper = None
+
+    @property
+    def is_ready(self):
+        return self.wrapper is not None
 
     def load(self, *, desktop=False):
         if self.wrapper is not None:
@@ -57,6 +58,17 @@ class CaptionEngine:
         self.wrapper = None
 
 
+def _check_muted(session, read):
+    muted_fn = getattr(read, "is_muted", None)
+    if not callable(muted_fn):
+        return
+    state = muted_fn()
+    if state is True:
+        session.audio_status = MUTED_STATUS
+    elif state is False and session.audio_status == MUTED_STATUS:
+        session.audio_status = ""
+
+
 def phrases(session, stop, rate, read, changed):
     """Reblock variable-sized mixer packets into complete 20 ms VAD frames."""
     import soxr
@@ -76,15 +88,18 @@ def phrases(session, stop, rate, read, changed):
         for audio in completed:
             # A quiet cut can leave up to a second for the next phrase.
             yield audio, segmenter.samples // 320, True
-        if elapsed >= 30 and segmenter.voiced_samples >= settings.min_speech_ms * 16:
+        if elapsed >= DRAFT_CADENCE_FRAMES and segmenter.voiced_samples >= settings.min_speech_ms * 16:
             elapsed = 0
             yield np.concatenate(segmenter.blocks), 0, False
+
+    _check_muted(session, read)
 
     while not stop.is_set():
         now = time.monotonic()
         if now - checked >= 1:
             if changed():
                 break
+            _check_muted(session, read)
             checked = now
         packet = read()
         if now < session.muted_until:
@@ -114,20 +129,26 @@ def phrases(session, stop, rate, read, changed):
 
 
 class Session:
-    """Keep CPU weights across pauses, but isolate each stream and its results."""
-    def __init__(self):
+    """Keep CPU weights in-process across pauses, isolating each stream and its results."""
+
+    def __init__(self, *, engine_factory=None):
         self.settings = replace(DictationSettings.load(), engine="sensevoice", language="auto",
                                 hotwords="", silence_ms=350, max_chunk_sec=3.5)
+        self._engine_factory = engine_factory
         self.quit = threading.Event()
         self._result_lock = threading.Lock()
-        self.worker = threading.Thread(target=self.recognize)
+        self.worker = threading.Thread(target=self.recognize, name="caption-asr", daemon=True)
         self.pending = deque()
+        self.results = deque()
         self.preview = ""
+        self.audio_status = ""
+        self.model_status = ""
         self.skipped_samples = 0
         self.loading_since = None
         self.frames = deque(maxlen=120 * 50)
         self.end, self.last_packet, self.spans = 0, None, {}
         self.playing, self.muted_until = None, 0
+        self.stop, self.cancel = threading.Event(), threading.Event()
 
     def record(self, frame, stamp, stop):
         with self._result_lock:
@@ -152,7 +173,7 @@ class Session:
                 return None
             start, end = self.spans[stamp]
             first = self.end - len(self.frames)
-            return np.concatenate(list(islice(self.frames, max(0, start-first-100), end-first+100)))
+            return np.concatenate(list(islice(self.frames, max(0, start - first - 100), end - first + 100)))
 
     def stop_replay(self):
         if self.playing is not None:
@@ -180,6 +201,7 @@ class Session:
             except Exception:
                 self.audio_status = "回听中断，请检查播放设备"
             self.stop_replay()
+        return None
 
     def replay(self, stamp):
         import sounddevice as sd
@@ -210,10 +232,11 @@ class Session:
         self.audio_status, self.model_status = "正在连接播放设备…", ""
         if not self.worker.is_alive():
             self.worker.start()
-        threading.Thread(target=self.capture, args=(self.stop, self.cancel), daemon=True).start()
+        threading.Thread(target=self.capture, args=(self.stop, self.cancel),
+                         name="caption-capture", daemon=True).start()
 
     def pause(self):
-        # Seal the queue before the window takes its final batch.
+        # Seal the queue before the bridge drains its final batch.
         with self._result_lock:
             self.stop.set()
             self.frames.clear()
@@ -222,7 +245,7 @@ class Session:
             self.preview = ""
             self.end, self.last_packet = 0, None
         self.stop_replay()
-        # Let an in-flight decode finish before cancelling a stuck worker.
+        # Allow an in-flight CPU decode to wrap up before flagging cancel.
         timer = threading.Timer(1.5, self.cancel.set)
         timer.daemon = True
         timer.start()
@@ -241,9 +264,21 @@ class Session:
                     self.audio_status = ""
                     for audio, retained, final in phrases(self, stop, rate, read, changed):
                         self.submit(audio, retained, final, stop, cancel)
-            except OSError:
+            except OSError as exc:
+                logging.warning("Caption audio loopback interrupted: %s", exc)
                 if not stop.is_set():
                     self.audio_status, self.preview = "正在重新连接播放设备…", ""
+                stop.wait(1)
+            except ModuleNotFoundError as exc:
+                logging.exception("Caption audio dependency missing")
+                if not stop.is_set():
+                    self.audio_status = f"缺少音频依赖 {exc.name or ''}，请安装依赖".strip()
+                    self.preview = ""
+                stop.wait(2)
+            except Exception:
+                logging.exception("Caption audio capture failed")
+                if not stop.is_set():
+                    self.audio_status, self.preview = "播放设备采集异常，正在重试…", ""
                 stop.wait(1)
 
     def submit(self, audio, retained, final, stop, cancel):
@@ -274,8 +309,8 @@ class Session:
             self.preview = ""
 
     def recognize(self):
-        engine = ProcessDictationEngine(self.settings, desktop=True, cancel_event=self.quit,
-                                         worker_target=_caption_worker)
+        factory = self._engine_factory or CaptionEngine
+        engine = factory(self.settings)
         last = time.monotonic()
         prepare = not engine.is_ready
         first_decode = True
@@ -294,13 +329,10 @@ class Session:
                     prepare = False
                     self.model_status = ""
                     self.loading_since = time.monotonic()
-                    engine.cancel_event = self.quit
                     try:
                         engine.load()
                         first_decode = True
                         last = time.monotonic()
-                    except DictationWorkerCancelled:
-                        break
                     except Exception:
                         self.model_status = "无法加载字幕，请检查 sherpa-onnx 和字幕模型文件"
                         logging.exception("Caption model failed to load")
@@ -309,16 +341,16 @@ class Session:
                         self.loading_since = None
                     continue  # reselect after cold load, never catch up on old drafts
                 stamp, audio, stop, cancel, final = job
-                if stop.is_set() or time.monotonic() - stamp > MAX_LAG:
+                if stop.is_set() or cancel.is_set() or time.monotonic() - stamp > MAX_LAG:
+                    with self._result_lock:
+                        if self.pending and self.pending[0] is job:
+                            self.pending.popleft()
                     continue
                 try:
-                    engine.cancel_event = cancel
                     if first_decode:
                         self.model_status = "正在识别…"
                         first_decode = False
-                    text = engine.transcribe_ready(audio, timeout=10)
-                except DictationWorkerCancelled:
-                    continue
+                    text = engine.transcribe(audio)
                 except Exception:
                     self.model_status = "这段未能识别，等待下一段…"
                     logging.exception("Caption recognition failed")
@@ -330,7 +362,7 @@ class Session:
                     self._expire(last)
                     if self.pending and self.pending[0] is job:
                         self.pending.popleft()
-                    if stop.is_set():
+                    if stop.is_set() or cancel.is_set():
                         continue
                     if text is not None:
                         self.model_status = ""

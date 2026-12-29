@@ -4,3 +4,4 @@ pystray==0.19.5
 Pillow>=10
 webrtcvad-wheels==2.0.14
 sherpa-onnx==1.13.5
+soxr==1.1.0

@@ -61,11 +61,12 @@
 
 ### 电脑播放声音的实时字幕
 
-托盘运行时按 **Shift+Win+H**（或右键托盘 **实时字幕**）开关悬浮窗，WASAPI 环回监听默认播放设备，支持点击句子回听（内存留近 2 分钟）、字号缩放（16–56 px）与复制近 3 分钟定稿。独立进程用 **sherpa-onnx** 跑本地 **SenseVoiceSmall INT8**（4 线程 CPU，`models/sherpa-onnx/sense-voice-zh-en-ja-ko-yue-2024-07-17/`），不加载 PyTorch、不占显卡租约、不写输入框。首次准备/修复：
+托盘运行时按 **Shift+Win+H**（或右键托盘 **实时字幕**）开关 .NET 8 WPF 透明悬浮窗（悬停工具栏、深色半透/浅色磨砂/无框影院三主题、0–95% 背景不透明度、矢量描边与 `Ctrl+Shift+L` 鼠标穿透锁）。WASAPI 环回监听默认播放设备（兼容 float32 及 PCM 16/24/32），支持点击句子回听（内存留近 2 分钟）、字号缩放（16–56 px）与复制近 3 分钟定稿。后端进程内在工作线程直接用 **sherpa-onnx** 跑本地 **SenseVoiceSmall INT8**（4 线程 CPU，`models/sherpa-onnx/sense-voice-zh-en-ja-ko-yue-2024-07-17/`），不加载 PyTorch、不占显卡租约、不写输入框。首次准备/修复：
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dictation.txt
 .\scripts\download-models.ps1 -Engine caption
+.\scripts\build-caption-overlay.ps1
 ```
 
 可直接启动 `.\.venv\Scripts\pythonw.exe -m zh_asr.live_caption`。听写、实时字幕与微信热识别会话（`zh_asr.realtime`）详规见 [docs/dictation-and-live-caption.md](docs/dictation-and-live-caption.md)。
