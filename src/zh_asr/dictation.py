@@ -45,6 +45,7 @@ class DictationSettings:
     hotwords: str = ""
     panel_monitor_ids: list[str] | None = None
     idle_unload_seconds: float = 1200
+    language: str | None = None
 
     def with_preferences(self) -> "DictationSettings":
         try:
@@ -209,7 +210,7 @@ class QwenDictationEngine:
                        max_inference_batch_size=1, max_new_tokens=384)
         if desktop and os.name == "nt":
             options["_weight_cache"] = project_root() / "outputs" / "dictation"
-        spec = replace(spec, options=options)
+        spec = replace(spec, options=options, language=self.settings.language or spec.language)
         self.wrapper = get_adapter(spec.adapter).build_model(
             spec, "cpu", prepare_model_env(), config.model_aliases)
         self.wrapper.model.model.eval()
