@@ -813,7 +813,8 @@ class WindowsHost:
         self._tk_module = tk_module
         self._tray_factory = tray_factory
         self._lock = threading.RLock()
-        self._events: queue.Queue[str] = queue.Queue()
+        self._events: queue.Queue[str | tuple[str, int]] = queue.Queue()
+        self.hotkey_trigger_ns: int | None = None
         self._ui_calls: queue.Queue[Callable[[], None]] = queue.Queue()
         self._status = "中文听写正在启动"
         self._detail = ""
@@ -1819,13 +1820,14 @@ class WindowsHost:
                 if self._shortcut_released:
                     return False
                 if down and self._win_keys and not self._alt_keys and not self._shift_keys:
+                    trigger_ns = time.monotonic_ns()
                     self._suppress_h = True
                     # Mark the gesture without swallowing Win-up or producing text.
                     try:
                         self._api.send_menu_mask()
                     except Exception:
                         pass
-                    self._events.put("toggle")
+                    self._events.put(("toggle", trigger_ns))
                     return True
 
             if event.vk_code == _VK_ESCAPE:
@@ -1885,6 +1887,9 @@ class WindowsHost:
                 action = self._events.get_nowait()
             except queue.Empty:
                 return
+            trigger_ns = None
+            if isinstance(action, tuple):
+                action, trigger_ns = action
             if action == "close":
                 self._close_requested = True
                 continue
@@ -1902,7 +1907,11 @@ class WindowsHost:
                 self._refresh_microphone_menu_ui()
                 continue
             if action == "toggle":
-                self._invoke_callback(self.on_hotkey, "切换听写失败")
+                self.hotkey_trigger_ns = trigger_ns
+                try:
+                    self._invoke_callback(self.on_hotkey, "切换听写失败")
+                finally:
+                    self.hotkey_trigger_ns = None
             elif action == "cancel":
                 self._invoke_callback(self.on_cancel, "取消听写失败")
             elif action == "copy":

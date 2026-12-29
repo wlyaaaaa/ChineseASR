@@ -91,6 +91,89 @@ def recording_with_chunks(count=2):
 
 
 class DictationTests(unittest.TestCase):
+    def test_delivery_history_keeps_a_gap_and_resets_without_replaying(self):
+        host = FakeHost([InsertionResult.INSERTED, InsertionResult.TEMPORARILY_UNAVAILABLE,
+                         InsertionResult.INSERTED])
+        controller = DictationController(host, DictationSettings(), FakeEngine(["甲", "乙二", "丙"]))
+        recording = controller.recording = recording_with_chunks(3)
+        controller._recognize(recording)
+        snapshot = controller.deliveries
+        self.assertEqual([(d.start, d.end, d.status) for d in snapshot],
+                         [(0, 1, "delivered"), (1, 3, "undelivered"), (3, 4, "delivered")])
+        self.assertEqual(host.last_text, "甲乙二丙")
+        self.assertEqual([text for text, _ in host.insertions], ["甲", "丙"])
+        self.assertEqual(host.attempts, ["甲", "乙二", "丙"])
+        with self.assertRaises(AttributeError):
+            snapshot[1].status = "delivered"
+        recording.capture_finished.set()
+        recording.recognition_finished.set()
+        controller._recording_finished(recording)
+        self.assertEqual(controller.deliveries, snapshot)
+        with patch.object(controller, "_schedule_microphone_open_timeout"):
+            controller.toggle()
+        self.assertEqual(controller.deliveries, ())
+        self.assertEqual(host.last_text, "甲乙二丙")
+
+    def test_first_phrase_clock_includes_capture_before_open_returns_and_stop_tail(self):
+        for tail in (False, True):
+            with patch("zh_asr.dictation.time") as clock, self.assertLogs("zh_asr.dictation", "INFO") as logs:
+                clock.monotonic_ns.side_effect = [n * 1_000_000 for n in (11, 31, 51, 81)]
+                host = FakeHost()
+                controller = DictationController(host, DictationSettings(), FakeEngine(["私密正文", "后句"]))
+                with patch.object(controller, "_schedule_microphone_open_timeout"):
+                    controller.toggle_visibility(1_000_000)
+                recording = controller.recording
+                audio = np.ones((1600, 1), dtype=np.float32)
+                recording.segmenter = SimpleNamespace(
+                    feed=lambda samples: [] if tail else [samples, samples],
+                    flush=lambda: audio[:, 0] if tail else None)
+                controller._audio_callback(recording, audio, None)
+                controller.stop()
+                controller._recognize(recording)
+            lines = [r.getMessage() for r in logs.records if "first_phrase" in r.msg]
+            self.assertEqual(len(lines), 1)
+            fields = dict(item.split("=") for item in lines[0].split()[2:])
+            self.assertEqual([int(fields[k]) for k in ("trigger_ns", "capture_ns", "first_chunk_ns",
+                                                       "model_ready_ns", "delivered_ns")],
+                             [n * 1_000_000 for n in (1, 11, 31, 51, 81)])
+            self.assertEqual([float(fields[k]) for k in ("open_ms", "segment_ms", "model_wait_ms",
+                                                         "recognize_and_send_ms", "total_ms")],
+                             [10, 20, 20, 30, 80])
+            for text in ("私密正文", "后句"):
+                self.assertNotIn(text, str(logs.output))
+                self.assertNotIn(text, repr(controller.deliveries))
+
+    def test_early_model_and_uncertain_first_send_do_not_claim_later_success(self):
+        host = FakeHost([InsertionResult.FAILED, InsertionResult.INSERTED])
+        controller = DictationController(host, DictationSettings(), FakeEngine(["疑句", "下一句"]))
+        recording = recording_with_chunks()
+        recording.trigger_ns, recording.capture_ns, recording.first_chunk_ns = 0, 10_000_000, 60_000_000
+        with patch("zh_asr.dictation.time") as clock, self.assertLogs("zh_asr.dictation", "INFO") as logs:
+            clock.monotonic_ns.side_effect = [30_000_000, 90_000_000]
+            controller._recognize(recording)
+        self.assertEqual([d.status for d in recording.deliveries], ["uncertain", "delivered"])
+        line, = [r.getMessage() for r in logs.records if "first_phrase" in r.msg]
+        self.assertIn("model_ready_ns=30000000 attempt_end_ns=90000000", line)
+        self.assertIn("model_wait_ms=0.000", line)
+        self.assertIn("recognize_and_send_ms=30.000", line)
+        self.assertNotIn("delivered_ns", line)
+        self.assertNotIn("疑句", str(logs.output))
+
+    def test_interrupted_send_keeps_uncertain_range_without_logging_exception_text(self):
+        host = FakeHost()
+        engine = FakeEngine(["不可记录"])
+        engine.load = engine.park = engine.dispose = lambda: None
+        controller = DictationController(host, DictationSettings(), engine)
+        recording = recording_with_chunks(1)
+        controller.commands.put(recording)
+        controller.commands.put(None)
+        with patch.object(host, "insert_text", side_effect=RuntimeError("不可记录")), \
+                self.assertLogs("zh_asr.dictation", "INFO") as logs:
+            controller._worker()
+        self.assertEqual(recording.deliveries[0].status, "uncertain")
+        self.assertEqual(host.last_text, "不可记录")
+        self.assertNotIn("不可记录", str(logs.output))
+
     def test_idle_worker_loads_only_for_recordings_and_reloads_after_expiry(self):
         host = FakeHost()
         engine = FakeEngine(["一", "二", "三"])

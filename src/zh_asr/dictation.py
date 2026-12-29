@@ -14,6 +14,7 @@ import queue
 import sys
 import threading
 import time
+from typing import Literal
 
 if __name__ == "__main__" and sys.platform == "win32":
     # The desktop path handles one audio stream. Avoid starting a desktop-wide
@@ -303,6 +304,15 @@ class QwenDictationEngine:
             lease.__exit__(None, None, None)
 
 
+@dataclass(frozen=True)
+class SegmentDelivery:
+    """Half-open character range in the session transcript, in recognition order."""
+
+    start: int
+    end: int
+    status: Literal["delivered", "undelivered", "uncertain"]
+
+
 @dataclass
 class Recording:
     chunks: queue.Queue
@@ -322,6 +332,47 @@ class Recording:
     open_timed_out: bool = False
     captured_samples: int = 0
     submitted_chunks: int = 0
+    _deliveries: list[SegmentDelivery] = field(default_factory=list, init=False)
+    trigger_ns: int = field(default_factory=time.monotonic_ns)
+    capture_ns: int | None = None
+    first_chunk_ns: int | None = None
+    model_ready_ns: int | None = None
+
+    @property
+    def deliveries(self) -> tuple[SegmentDelivery, ...]:
+        return tuple(self._deliveries)
+
+    def submit_chunk(self, chunk: np.ndarray) -> None:
+        if not self.submitted_chunks:
+            self.first_chunk_ns = time.monotonic_ns()
+        self.chunks.put(chunk)
+        self.submitted_chunks += 1
+
+    def record_delivery(self, start: int, result: InsertionResult | None) -> None:
+        # SendInput failure can include partial delivery. Never replay it.
+        status = "uncertain"
+        if result is InsertionResult.INSERTED:
+            status = "delivered"
+        elif result is InsertionResult.TEMPORARILY_UNAVAILABLE:
+            status = "undelivered"
+        self._deliveries.append(SegmentDelivery(start, len(self.text), status))
+        if len(self._deliveries) != 1:
+            return
+        end = time.monotonic_ns()
+        capture, chunk, ready = self.capture_ns, self.first_chunk_ns, self.model_ready_ns
+        if capture is None or chunk is None or ready is None:
+            return
+        # Activation overlaps capture. Count only the wait left after segmentation.
+        runnable = max(chunk, ready)
+        LOG.info(
+            "dictation first_phrase trigger_ns=%d capture_ns=%d first_chunk_ns=%d "
+            "model_ready_ns=%d %s=%d open_ms=%.3f segment_ms=%.3f model_wait_ms=%.3f "
+            "recognize_and_send_ms=%.3f total_ms=%.3f",
+            self.trigger_ns, capture, chunk, ready,
+            "delivered_ns" if status == "delivered" else "attempt_end_ns", end,
+            (capture - self.trigger_ns) / 1e6, (chunk - capture) / 1e6,
+            (runnable - chunk) / 1e6, (end - runnable) / 1e6, (end - self.trigger_ns) / 1e6,
+        )
 
     def capture_failed(self, message: str) -> None:
         self.error = message
@@ -341,6 +392,8 @@ class DictationController:
         self.commands: queue.Queue = queue.Queue()
         self.audio_commands: queue.Queue = queue.Queue()
         self.recording: Recording | None = None
+        self._last_deliveries: tuple[SegmentDelivery, ...] = ()
+        self._trigger_ns = 0
         self.model_ready = False
         self.pending_start = False
         self.worker = threading.Thread(target=self._worker, name="dictation-asr", daemon=True)
@@ -352,7 +405,14 @@ class DictationController:
         self.audio_commands.put(("devices", False))
         self.worker.start()
 
-    def toggle(self) -> None:
+    @property
+    def deliveries(self) -> tuple[SegmentDelivery, ...]:
+        """Current or just-finished session, without retaining its audio or text."""
+        recording = self.recording
+        return recording.deliveries if recording is not None else self._last_deliveries
+
+    def toggle(self, trigger_ns: int | None = None) -> None:
+        self._trigger_ns = time.monotonic_ns() if trigger_ns is None else trigger_ns
         LOG.info("dictation toggle received")
         self.host.open_panel()
         if self.quit_event.is_set():
@@ -375,19 +435,20 @@ class DictationController:
             return
         self._begin_recording()
 
-    def toggle_visibility(self) -> None:
+    def toggle_visibility(self, trigger_ns: int | None = None) -> None:
         """Hotkeys control visibility; the on-panel button controls recording."""
         if self.host.panel_visible:
             self.hide()
         else:
-            self.toggle()
+            self.toggle(trigger_ns)
 
     def _begin_recording(self) -> None:
         if self.quit_event.is_set():
             return
         recording = Recording(queue.Queue(),
                               threading.Event(), threading.Event(), settings=self.settings,
-                              segmenter=None)
+                              trigger_ns=self._trigger_ns)
+        self._last_deliveries = ()
         self.recording = recording
         self.host.set_busy(True)
         self.host.show("正在打开麦克风", "再次按快捷键或按钮可暂停")
@@ -533,10 +594,11 @@ class DictationController:
                 recording.capture_failed("麦克风采样率尚未准备好，请重新开始听写")
             else:
                 try:
+                    if not recording.captured_samples:
+                        recording.capture_ns = time.monotonic_ns()
                     recording.captured_samples += len(data)
                     for chunk in recording.segmenter.feed(data[:, 0]):
-                        recording.chunks.put(chunk)
-                        recording.submitted_chunks += 1
+                        recording.submit_chunk(chunk)
                     return
                 except Exception:
                     LOG.exception("microphone callback failed")
@@ -571,8 +633,7 @@ class DictationController:
                     else None
                 )
                 if tail is not None and not cancel:
-                    recording.chunks.put(tail)
-                    recording.submitted_chunks += 1
+                    recording.submit_chunk(tail)
                 recording.chunks.put(None)
                 self.audio_commands.put(("close", recording))
         LOG.info(
@@ -614,6 +675,7 @@ class DictationController:
             return
         if self.recording is not recording:
             return
+        self._last_deliveries = recording.deliveries
         self.recording = None
         self.host.set_busy(False)
         if recording.error:
@@ -722,6 +784,8 @@ class DictationController:
                         return False
             try:
                 self.engine.activate()
+                if not recording.text:
+                    recording.model_ready_ns = time.monotonic_ns()
                 if recording.cancelled.is_set() or self.quit_event.is_set():
                     return False
                 if not recording.stopped.is_set():
@@ -767,9 +831,15 @@ class DictationController:
                 break
             if not text:
                 continue
+            start = len(recording.text)
             recording.text += text
             self.host.set_last_text(recording.text)
-            insertion_result = self.host.insert_text(text, cancelled=recording.cancelled)
+            try:
+                insertion_result = self.host.insert_text(text, cancelled=recording.cancelled)
+            except Exception:
+                recording.record_delivery(start, None)
+                raise RuntimeError("dictation insertion interrupted") from None
+            recording.record_delivery(start, insertion_result)
             if recording.cancelled.is_set() or self.quit_event.is_set():
                 break
             if insertion_result is InsertionResult.TEMPORARILY_UNAVAILABLE:
@@ -879,7 +949,7 @@ def main(argv=None) -> int:
                        on_cancel=lambda: controller.cancel(),
                        on_quit=lambda: controller.close(),
                        on_hide=lambda: controller.hide(),
-                       on_hotkey=lambda: controller.toggle_visibility(),
+                       on_hotkey=lambda: controller.toggle_visibility(host.hotkey_trigger_ns),
                        on_device_change=lambda value: controller.select_microphone(value),
                        on_refresh_devices=lambda: controller.refresh_devices(),
                        monitor_ids=settings.panel_monitor_ids)
