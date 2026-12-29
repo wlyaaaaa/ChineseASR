@@ -1007,8 +1007,9 @@ class TranscriptionService:
         result = None
         try:
             with self._lock:
-                job = self._jobs[job_id]
-                if job.status == "canceled":
+                # Canceled jobs can age out of terminal history before their queue turn.
+                job = self._jobs.get(job_id)
+                if job is None or job.status == "canceled":
                     return
                 job.status = "running"
                 if job.request.mode != "quick":

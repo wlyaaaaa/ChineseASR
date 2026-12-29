@@ -378,7 +378,8 @@ def _local_status(state: dict, root: Path, *, accepted: dict | None = None) -> d
     if status not in {"queued", "running", "blocked", "succeeded", "failed", "canceled"}:
         state.pop("local_job_id", None)
         return {**state, "status": "failed", "error": "local_status_invalid", "retryable": True}
-    state.setdefault("local_started_at", job.get("created_at", time.time()))
+    # The digest's saved clock can belong to an earlier attempt at the same audio.
+    state["local_started_at"] = job.get("created_at", state.get("local_started_at", time.time()))
     if status in {"queued", "running"} and time.time() - state["local_started_at"] > LOCAL_TIMEOUT_SECONDS:
         try:
             if request.get("audio_sha256") == state["source_audio_sha256"]:
