@@ -2,7 +2,8 @@
 param(
     [ValidateSet('Install', 'Start', 'Stop', 'Restart', 'Status', 'Uninstall')]
     [string]$Mode = 'Status',
-    [switch]$SkipDependencies
+    [switch]$SkipDependencies,
+    [switch]$CreateShortcut
 )
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -170,7 +171,7 @@ try {
         # The hotkey must respond at interactive priority even though the task starts hidden.
         $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Priority 5
         Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Description 'Local ChineseASR Win+H dictation for the signed-in user. Restore with scripts\dictation.ps1 -Mode Install.' -Force | Out-Null
-        Install-DictationShortcut
+        if ($CreateShortcut) { Install-DictationShortcut }
         Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
     } elseif ($Mode -eq 'Start') {
         Start-DictationHost
