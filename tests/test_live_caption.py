@@ -18,6 +18,54 @@ from zh_asr.gpu_broker import GpuBrokerConflict
 
 
 class CaptionTests(unittest.TestCase):
+    def panel(self):
+        panel = live.CaptionWindow.__new__(live.CaptionWindow)
+        panel.paint, panel.root, panel.reset_timer = Mock(), Mock(), None
+        panel.session, panel.running, panel.history = caption_audio.Session(), False, live.History()
+        return panel
+
+    def test_copy_before_next_tick_includes_pending_lines_by_capture_time_once(self):
+        panel = self.panel()
+        panel.running = True
+        panel.session.results = deque([(19.9, "过期"), (20, "甲"), (199, "乙\n丙")])
+        with patch.object(live.time, "monotonic", return_value=200):
+            panel.copy()
+            self.assertFalse(panel.session.results)
+            panel.root.clipboard_append.assert_called_once_with("甲\n乙 丙")
+            panel.copy()
+        self.assertEqual(list(panel.history), [(20, "甲"), (199, "乙 丙")])
+
+    def test_success_is_delivered_before_park_failure_and_next_phrase_reloads(self):
+        session = caption_audio.Session()
+        stamp = time.monotonic()
+        def capture(stop, cancel):
+            for phrase in ("甲", "乙"):
+                session.pending.append((stamp, phrase, stop, cancel))
+        session.capture = capture
+        engine = Mock(is_ready=True)
+        engine.transcribe.side_effect = lambda phrase: phrase
+        engine.dispose.side_effect = lambda: setattr(engine, "is_ready", False)
+        engine.load.side_effect = lambda: setattr(engine, "is_ready", True)
+        snapshots, parked = [], threading.Event()
+        def park():
+            snapshots.append(list(session.results))
+            if len(snapshots) == 1:
+                raise TimeoutError("park")
+            parked.set()
+        engine.park.side_effect = park
+        with patch.object(caption_audio, "ProcessDictationEngine", return_value=engine):
+            try:
+                session.start()
+                self.assertTrue(parked.wait(5))
+                engine.dispose.assert_called_once()
+                engine.load.assert_called_once()
+                self.assertEqual(engine.transcribe.call_count, 2)
+                self.assertEqual(snapshots, [[(stamp, "甲")], [(stamp, "甲"), (stamp, "乙")]])
+                self.assertEqual(session.model_status, "")
+            finally:
+                session.close()
+                session.worker.join(3)
+
     def test_only_explicit_copy_writes_recent_capture_times_in_order(self):
         clipboard = Mock()
         items = live.History([(19.9, "过期"), (20, "甲"), (130, "乙"), (198, "丙")])
@@ -107,25 +155,32 @@ class CaptionTests(unittest.TestCase):
         def one(settings, stop, *args):
             yield np.ones(16000, np.float32)
             stop.wait(3)
-        panel = live.CaptionWindow.__new__(live.CaptionWindow)
-        panel.paint, panel.session, panel.running = Mock(), caption_audio.Session(), False
+        panel = self.panel()
         with patch.object(caption_audio, "loopback", stream), patch.object(caption_audio, "phrases", one), \
                 patch.object(caption_audio, "ProcessDictationEngine", return_value=engine) as factory:
             try:
                 panel.toggle()
                 self.assertTrue(in_flight.wait(5))
+                stamp = time.monotonic()
+                panel.session.results.extend([(stamp-181, "过期"), (stamp, "已完成")])
                 panel.toggle()
-                finish.set()
+                self.assertEqual(list(panel.history), [(stamp, "已完成")])
+                panel.copy()
+                panel.root.clipboard_append.assert_called_once_with("已完成")
                 self.assertTrue(closed.wait(1))
-                self.assertTrue(parked.wait(1))
                 self.assertFalse(panel.session.results)
                 engine.transcribe.side_effect = [GpuBrokerConflict("dictation active"), "本轮"]
                 panel.toggle()
+                finish.set()
+                self.assertTrue(parked.wait(1))
                 deadline = time.monotonic() + 3
                 while not panel.session.results and time.monotonic() < deadline:
                     time.sleep(.01)
                 self.assertEqual([text for _, text in panel.session.results], ["本轮"])
+                panel.copy()
+                panel.root.clipboard_append.assert_called_with("已完成\n本轮")
             finally:
+                finish.set()
                 panel.session.close()
                 panel.session.worker.join(3)
             factory.assert_called_once()

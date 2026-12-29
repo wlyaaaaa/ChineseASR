@@ -1,6 +1,7 @@
 """In-memory system audio → short speech segments → supervised local Qwen."""
 from collections import deque
 from dataclasses import replace
+import logging
 import threading
 import time
 
@@ -54,6 +55,7 @@ class Session:
         self.settings = replace(DictationSettings.load(), language="auto", hotwords="",
                                 silence_ms=400, max_chunk_sec=4)
         self.quit = threading.Event()
+        self._result_lock = threading.Lock()
         self.worker = threading.Thread(target=self.recognize)
         self.pending = deque(maxlen=300)
 
@@ -66,7 +68,9 @@ class Session:
             self.worker.start()
 
     def pause(self):
-        self.stop.set()
+        # Seal the queue before the window takes its final batch.
+        with self._result_lock:
+            self.stop.set()
         # Give an in-flight phrase time to park and return the lease normally.
         timer = threading.Timer(1.5, self.cancel.set)
         timer.daemon = True
@@ -109,21 +113,31 @@ class Session:
                             continue
                         engine.cancel_event = cancel
                         text = engine.transcribe(audio)
-                        engine.park()  # yield to dictation even under continuous playback
-                        last = time.monotonic()
-                        self.model_status = ""
-                        if text and not stop.is_set():
-                            self.results.append((stamp, text))
-                        break
                     except GpuBrokerConflict:
                         self.model_status = "等待识别…"
                         stop.wait(.5)
+                        continue
                     except DictationWorkerCancelled:
                         break
                     except Exception:
                         self.model_status = "这段未能识别，等待下一段…"
                         stop.wait(2)
                         break
+                    with self._result_lock:
+                        if not stop.is_set():
+                            self.model_status = ""
+                            if text:
+                                self.results.append((stamp, text))
+                    # Always yield to dictation. Cleanup must never retry a delivered phrase.
+                    try:
+                        engine.park()
+                    except Exception:
+                        try:
+                            engine.dispose()
+                        except Exception:
+                            logging.exception("Failed to dispose caption worker after GPU cleanup")
+                    last = time.monotonic()
+                    break
                 else:
                     self.model_status = ""
         finally:

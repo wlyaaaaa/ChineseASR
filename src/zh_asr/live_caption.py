@@ -217,7 +217,14 @@ class CaptionWindow:
         self.body.yview_scroll(-1 if e.delta > 0 else 1, "units")
         self.follow = self.body.yview()[1] >= .9999
 
+    def _drain_results(self):
+        while self.session.results:
+            stamp, line = self.session.results.popleft()
+            self.history.append((stamp, " ".join(line.splitlines())))
+
     def copy(self):
+        if self.running:
+            self._drain_results()
         self.notice = self.history.copy(self.root)
         self.status = None
         self.paint()
@@ -229,11 +236,14 @@ class CaptionWindow:
         self.reset_timer = self.root.after(1300, reset)
 
     def toggle(self):
-        self.running = not self.running
         if self.running:
-            self.session.start()
-        else:
             self.session.pause()
+            self._drain_results()
+            self.history.expire(time.monotonic())
+            self.status = None
+        else:
+            self.session.start()
+        self.running = not self.running
         self.paint()
 
     def tick(self):
@@ -243,9 +253,7 @@ class CaptionWindow:
         status = "已暂停"
         before = len(self.history)
         if self.running:
-            while self.session.results:
-                stamp, line = self.session.results.popleft()
-                self.history.append((stamp, " ".join(line.splitlines())))
+            self._drain_results()
             status = self.session.audio_status or self.session.model_status
             if not self.history and not status:
                 status = "等待电脑播放声音…"
