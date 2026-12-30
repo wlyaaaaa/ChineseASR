@@ -1328,16 +1328,16 @@ class WindowsHost:
                 for y in (25, 30, 35):
                     draw.ellipse(box((x-1, y-1, x+1, y+1)), fill="#c4cec7")
         elif kind == "device":
-            draw.line(box((5, 10, 9, 14, 13, 10)), fill="#238957", width=round(1.6*scale))
+            draw.line(box((5, 10, 9, 14, 13, 10)), fill="#00A650", width=round(1.6*scale))
         elif kind == "close":
             if hover:
                 draw.ellipse(box((1, 1, 27, 27)), fill="#eef3ef")
             draw.line(box((10, 10, 18, 18)), fill="#66766c", width=round(1.6*scale))
             draw.line(box((18, 10, 10, 18)), fill="#66766c", width=round(1.6*scale))
         else:
-            fill = "#13ae65" if active else ("#dcf5e6" if hover else "#edf9f2")
-            ink = "#ffffff" if active else "#18985a"
-            draw.ellipse(box((2, 2, 46, 46)), fill=fill, outline="#87d5aa", width=scale)
+            fill = "#00A650" if active else ("#dcf5e7" if hover else "#eefaf4")
+            ink = "#ffffff" if active else "#00A650"
+            draw.ellipse(box((2, 2, 46, 46)), fill=fill, outline="#7ad9a6", width=scale)
             draw.rounded_rectangle(box((20, 10, 28, 28)), radius=4*scale, fill=ink)
             draw.arc(box((15, 19, 33, 37)), start=0, end=180, fill=ink, width=2*scale)
             draw.line(box((15, 23, 15, 28)), fill=ink, width=2*scale)
@@ -1376,10 +1376,10 @@ class WindowsHost:
         }:
             return "#e3a008"
         if recording or status == "准备就绪":
-            return "#16a765"
+            return "#00A650"
         if busy:
             return "#e3a008"
-        return "#16a765"
+        return "#00A650"
 
     def _paint_status_indicator_ui(self, panel: _OverlayPanel | None = None) -> None:
         color = self._status_indicator_color()

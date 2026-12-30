@@ -564,7 +564,7 @@ class WindowsHostTests(unittest.TestCase):
     def test_status_dot_colors_distinguish_available_waiting_and_error(self):
         host = self.make_host()
         host._status = "准备就绪"
-        self.assertEqual("#16a765", host._status_indicator_color())
+        self.assertEqual("#00A650", host._status_indicator_color())
         host._status = "正在打开麦克风"
         self.assertEqual("#e3a008", host._status_indicator_color())
         host._recording = True
@@ -575,7 +575,7 @@ class WindowsHostTests(unittest.TestCase):
         host._status = "等待输入位置"
         self.assertEqual("#e3a008", host._status_indicator_color())
         host._status = "正在聆听"
-        self.assertEqual("#16a765", host._status_indicator_color())
+        self.assertEqual("#00A650", host._status_indicator_color())
         host._recording = False
         host._error = True
         self.assertEqual("#e5654f", host._status_indicator_color())
