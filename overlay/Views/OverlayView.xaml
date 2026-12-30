@@ -458,11 +458,11 @@
                             Background="{Binding SegmentTrackBrush}"
                             CornerRadius="7">
                             <StackPanel Orientation="Horizontal">
-                                <Button Click="ThemeDark_Click" Content="深色" Padding="7,0" ToolTip="深色半透 (72%)">
+                                <Button Click="ThemeLight_Click" Content="浅色" Padding="7,0" ToolTip="浅色磨砂 (默认 85%)">
                                     <Button.Style>
                                         <Style BasedOn="{StaticResource SegmentButtonStyle}" TargetType="Button">
                                             <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsDarkTheme}" Value="True">
+                                                <DataTrigger Binding="{Binding IsLightTheme}" Value="True">
                                                     <Setter Property="Background" Value="{Binding SegmentActiveBrush}" />
                                                     <Setter Property="Foreground" Value="{Binding ControlForegroundBrush}" />
                                                     <Setter Property="FontWeight" Value="SemiBold" />
@@ -471,11 +471,11 @@
                                         </Style>
                                     </Button.Style>
                                 </Button>
-                                <Button Click="ThemeLight_Click" Content="浅色" Padding="7,0" ToolTip="浅色磨砂 (85%)">
+                                <Button Click="ThemeDark_Click" Content="深色" Padding="7,0" ToolTip="深色半透 (72%)">
                                     <Button.Style>
                                         <Style BasedOn="{StaticResource SegmentButtonStyle}" TargetType="Button">
                                             <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsLightTheme}" Value="True">
+                                                <DataTrigger Binding="{Binding IsDarkTheme}" Value="True">
                                                     <Setter Property="Background" Value="{Binding SegmentActiveBrush}" />
                                                     <Setter Property="Foreground" Value="{Binding ControlForegroundBrush}" />
                                                     <Setter Property="FontWeight" Value="SemiBold" />

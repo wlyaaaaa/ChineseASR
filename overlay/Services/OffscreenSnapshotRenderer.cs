@@ -15,19 +15,25 @@ public static class OffscreenSnapshotRenderer
     public const int OverlayHeight = 236;
     public const int FramePadding = 32;
 
-    public static void RenderToFile(string outputPath, string themeArg, string stateArg, int? widthOverride = null)
+    public static void RenderToFile(string outputPath, string? themeArg, string stateArg, int? widthOverride = null)
     {
-        var theme = CaptionSettings.ParseTheme(themeArg);
         string state = (stateArg ?? "idle").Trim().ToLowerInvariant();
         int overlayWidth = widthOverride.HasValue
             ? Math.Max((int)WindowPlacementCalculator.MinWidth, widthOverride.Value)
             : OverlayWidth;
 
         var vm = new OverlayViewModel();
-        vm.DefaultFontSize = 24;
-        vm.SelectTheme(theme);
-        vm.FontSize = 24;
-        vm.Topmost = true;
+        if (string.IsNullOrWhiteSpace(themeArg))
+        {
+            vm.ApplySettings(CaptionSettings.CreateDefault(), 24);
+        }
+        else
+        {
+            vm.DefaultFontSize = 24;
+            vm.SelectTheme(CaptionSettings.ParseTheme(themeArg));
+            vm.FontSize = 24;
+            vm.Topmost = true;
+        }
 
         var sampleState = new ServerMessage
         {

@@ -13,8 +13,8 @@ public sealed class OverlayViewModel : INotifyPropertyChanged
     private static readonly Color AccentGreenColor = Color.FromRgb(0x00, 0xA6, 0x50);
     private static readonly Color PausedDotColor = Color.FromRgb(0x8C, 0x95, 0xA3);
 
-    private CaptionThemePreset _themePreset = CaptionThemePreset.Dark;
-    private int _opacityPercent = 72;
+    private CaptionThemePreset _themePreset = CaptionThemePreset.Light;
+    private int _opacityPercent = 85;
     private bool _strokeEnabled;
     private int _fontSize = 24;
     private int _defaultFontSize = 24;

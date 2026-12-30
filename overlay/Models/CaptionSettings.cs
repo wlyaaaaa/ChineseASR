@@ -6,8 +6,8 @@ namespace ChineseASR.CaptionOverlay.Models;
 
 public enum CaptionThemePreset
 {
-    Dark,
     Light,
+    Dark,
     Cinema,
 }
 
@@ -53,10 +53,10 @@ public sealed class CaptionSettings
     public int? FontSize { get; set; }
 
     [JsonPropertyName("theme")]
-    public string Theme { get; set; } = "dark";
+    public string Theme { get; set; } = "light";
 
     [JsonPropertyName("opacity")]
-    public int OpacityPercent { get; set; } = 72;
+    public int OpacityPercent { get; set; } = 85;
 
     [JsonPropertyName("stroke")]
     public bool StrokeEnabled { get; set; } = false;
@@ -70,16 +70,16 @@ public sealed class CaptionSettings
     public static readonly IReadOnlyDictionary<CaptionThemePreset, ThemeDefaults> Themes =
         new Dictionary<CaptionThemePreset, ThemeDefaults>
         {
-            [CaptionThemePreset.Dark] = new(CaptionThemePreset.Dark, "dark", "深色半透", "深色", 72, false),
             [CaptionThemePreset.Light] = new(CaptionThemePreset.Light, "light", "浅色磨砂", "浅色", 85, false),
+            [CaptionThemePreset.Dark] = new(CaptionThemePreset.Dark, "dark", "深色半透", "深色", 72, false),
             [CaptionThemePreset.Cinema] = new(CaptionThemePreset.Cinema, "cinema", "无框影院", "影院", 0, true),
         };
 
     public static CaptionThemePreset ParseTheme(string? key) => key?.Trim().ToLowerInvariant() switch
     {
-        "light" => CaptionThemePreset.Light,
+        "dark" => CaptionThemePreset.Dark,
         "cinema" => CaptionThemePreset.Cinema,
-        _ => CaptionThemePreset.Dark,
+        _ => CaptionThemePreset.Light,
     };
 
     public static string ThemeToKey(CaptionThemePreset preset) => Themes[preset].Key;

@@ -17,7 +17,7 @@ public partial class App : Application
         string? snapshotPath = GetOption(args, "--render-snapshot");
         if (!string.IsNullOrWhiteSpace(snapshotPath))
         {
-            string theme = GetOption(args, "--theme") ?? "dark";
+            string? theme = GetOption(args, "--theme");
             string state = GetOption(args, "--state") ?? "idle";
             int? widthOverride = int.TryParse(GetOption(args, "--width"), out int parsedW) ? parsedW : null;
             try

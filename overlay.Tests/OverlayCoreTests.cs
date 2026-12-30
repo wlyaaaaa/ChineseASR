@@ -75,7 +75,7 @@ public sealed class OverlayCoreTests
     public void Opacity_ClampsTo0Through95_AndOnlyChangesCardAlphaLeavingTextOpaque()
     {
         var vm = new OverlayViewModel();
-        Assert.Equal(72, vm.OpacityPercent);
+        Assert.Equal(85, vm.OpacityPercent);
 
         vm.OpacityPercent = 120;
         Assert.Equal(95, vm.OpacityPercent);
@@ -101,25 +101,26 @@ public sealed class OverlayCoreTests
     {
         var vm = new OverlayViewModel();
 
-        // Dark default
-        Assert.Equal(CaptionThemePreset.Dark, vm.ThemePreset);
-        Assert.Equal(72, vm.OpacityPercent);
-        Assert.False(vm.StrokeEnabled);
-        Assert.Equal(0.0, vm.EffectiveStrokeThickness);
-        var darkCard = Assert.IsType<SolidColorBrush>(vm.CardBackgroundBrush);
-        Assert.Equal(0x14, darkCard.Color.R);
-        Assert.Equal(0x18, darkCard.Color.G);
-        Assert.Equal(0x1F, darkCard.Color.B);
-
-        // Light frosted warm paper
-        vm.SelectTheme(CaptionThemePreset.Light);
+        // Light frosted warm paper default
+        Assert.Equal(CaptionThemePreset.Light, vm.ThemePreset);
         Assert.True(vm.IsLightTheme);
         Assert.Equal(85, vm.OpacityPercent);
         Assert.False(vm.StrokeEnabled);
+        Assert.Equal(0.0, vm.EffectiveStrokeThickness);
         var lightCard = Assert.IsType<SolidColorBrush>(vm.CardBackgroundBrush);
         Assert.Equal(0xFA, lightCard.Color.R);
         Assert.Equal(0xF9, lightCard.Color.G);
         Assert.Equal(0xF5, lightCard.Color.B);
+
+        // Dark translucent optional preset
+        vm.SelectTheme(CaptionThemePreset.Dark);
+        Assert.True(vm.IsDarkTheme);
+        Assert.Equal(72, vm.OpacityPercent);
+        Assert.False(vm.StrokeEnabled);
+        var darkCard = Assert.IsType<SolidColorBrush>(vm.CardBackgroundBrush);
+        Assert.Equal(0x14, darkCard.Color.R);
+        Assert.Equal(0x18, darkCard.Color.G);
+        Assert.Equal(0x1F, darkCard.Color.B);
 
         // Frameless cinema: 0% background + crisp StrokeDecorator outline ON
         vm.SelectTheme(CaptionThemePreset.Cinema);
@@ -130,7 +131,11 @@ public sealed class OverlayCoreTests
         var cinemaCard = Assert.IsType<SolidColorBrush>(vm.CardBackgroundBrush);
         Assert.Equal(0, cinemaCard.Color.A);
 
-        // Stroke toggle still works independently in Dark theme
+        // Stroke toggle still works independently in Light and Dark themes
+        vm.SelectTheme(CaptionThemePreset.Light);
+        vm.StrokeEnabled = true;
+        Assert.True(vm.EffectiveStrokeThickness >= 2.2);
+
         vm.SelectTheme(CaptionThemePreset.Dark);
         vm.StrokeEnabled = true;
         Assert.True(vm.EffectiveStrokeThickness >= 2.2);
@@ -169,22 +174,42 @@ public sealed class OverlayCoreTests
     [Fact]
     public void CaptionSettings_MigratesV1AndV2ToV3Gracefully()
     {
-        // Legacy v1 array resets to defaults
+        // ParseTheme falls back to Light for null/empty/unknown, preserving dark/cinema switches
+        Assert.Equal(CaptionThemePreset.Light, CaptionSettings.ParseTheme(null));
+        Assert.Equal(CaptionThemePreset.Light, CaptionSettings.ParseTheme(""));
+        Assert.Equal(CaptionThemePreset.Light, CaptionSettings.ParseTheme("unknown"));
+        Assert.Equal(CaptionThemePreset.Light, CaptionSettings.ParseTheme("light"));
+        Assert.Equal(CaptionThemePreset.Dark, CaptionSettings.ParseTheme("dark"));
+        Assert.Equal(CaptionThemePreset.Cinema, CaptionSettings.ParseTheme("cinema"));
+
+        // Legacy v1 array resets to defaults (Light 85%)
         var fromV1 = CaptionSettings.ParseJson("[1778,1336,1070,372,21]");
         Assert.Equal(3, fromV1.Version);
         Assert.Null(fromV1.X);
-        Assert.Equal("dark", fromV1.Theme);
-        Assert.Equal(72, fromV1.OpacityPercent);
+        Assert.Equal("light", fromV1.Theme);
+        Assert.Equal(85, fromV1.OpacityPercent);
+        Assert.False(fromV1.StrokeEnabled);
 
-        // Legacy v2 object migrates geometry/size (converting physical px on HiDPI) and fills v3 defaults
+        // Legacy v2 object migrates geometry/size (converting physical px on HiDPI) and fills v3 Light defaults
         var fromV2 = CaptionSettings.ParseJson("""{"v": 2, "x": 727, "y": 765, "w": 1061, "h": 217, "size": 28}""");
         Assert.Equal(3, fromV2.Version);
         Assert.True(fromV2.MigratedFromPhysicalPixels);
         Assert.Equal(28, fromV2.FontSize);
-        Assert.Equal("dark", fromV2.Theme);
-        Assert.Equal(72, fromV2.OpacityPercent);
+        Assert.Equal("light", fromV2.Theme);
+        Assert.Equal(85, fromV2.OpacityPercent);
         Assert.False(fromV2.StrokeEnabled);
         Assert.True(fromV2.Topmost);
+
+        // v3 with missing/unknown theme falls back to Light 85%, while explicit dark stays Dark 72%
+        var v3MissingTheme = CaptionSettings.ParseJson("""{"v": 3}""");
+        Assert.Equal("light", v3MissingTheme.Theme);
+        Assert.Equal(85, v3MissingTheme.OpacityPercent);
+        Assert.False(v3MissingTheme.StrokeEnabled);
+
+        var v3ExplicitDark = CaptionSettings.ParseJson("""{"v": 3, "theme": "dark"}""");
+        Assert.Equal("dark", v3ExplicitDark.Theme);
+        Assert.Equal(72, v3ExplicitDark.OpacityPercent);
+        Assert.False(v3ExplicitDark.StrokeEnabled);
 
         // Resolve v2 migrated settings on 1.5x HiDPI monitor
         var primaryHiDpi = new MonitorWorkArea(0, 0, 1707, 928, IsPrimary: true, DpiScale: 1.5);

@@ -666,6 +666,9 @@ class CaptionTests(unittest.TestCase):
                 emit({"test_action": "dump"})
                 dump = json.loads(proc.stdout.readline())
                 self.assertEqual(dump["cmd"], "state_dump")
+                self.assertEqual(dump["snapshot"]["theme"], "light")
+                self.assertEqual(dump["snapshot"]["opacity"], 85)
+                self.assertFalse(dump["snapshot"]["stroke"])
                 self.assertEqual(dump["snapshot"]["copy_notice"], "已复制")
                 self.assertEqual(dump["snapshot"]["replaying_id"], item_id)
 
