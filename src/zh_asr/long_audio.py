@@ -8,7 +8,7 @@ import re
 import uuid
 import wave
 from dataclasses import dataclass, field, fields
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Any, Mapping
 
@@ -952,7 +952,7 @@ def _new_manifest(
         "chunk_sec": run_identity["effective_chunk_sec"],
         **run_identity,
         "run_fingerprint": fingerprint,
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
         "evidence_status": _aggregate_evidence_status(states),
         "evidence_failures": _aggregate_evidence_failures(states),
         "chunks": [state.to_dict() for state in states],

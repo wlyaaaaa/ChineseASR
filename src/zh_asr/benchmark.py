@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -74,7 +74,7 @@ def build_benchmark_manifest(
     manifest = {
         "schema_version": 2,
         "version": 1,
-        "generated": datetime.now().isoformat(timespec="seconds"),
+        "generated": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds"),
         "description": "User-provided ChineseASR benchmark manifest.",
         "audio_dir": str(audio_root),
         "truth_dir": str(truth_root),

@@ -10,7 +10,9 @@ import subprocess
 import time
 import wave
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+_BEIJING = timezone(timedelta(hours=8))
 from pathlib import Path
 from typing import Any, Callable
 
@@ -172,7 +174,7 @@ def generate_builtin_corpus(
         "schema_version": 2,
         "comparison_policy": COMPARISON_POLICY_VERSION,
         "version": 1,
-        "generated": datetime.now().isoformat(timespec="seconds"),
+        "generated": datetime.now(_BEIJING).isoformat(timespec="seconds"),
         "description": "Built-in privacy-free ChineseASR evaluation corpus.",
         "model_config": snapshot_model_config(model_config),
         "invocation": capture_invocation(),
@@ -220,7 +222,7 @@ def run_evaluation(
     for identifier in identifiers:
         if not identifier or identifier in {".", ".."} or "/" in identifier or "\\" in identifier or ":" in identifier:
             raise ValueError("Evaluation case identifiers must be single path components")
-    run_started_at = datetime.now()
+    run_started_at = datetime.now(_BEIJING)
     run_started_perf = time.perf_counter()
     results: list[EvalCaseResult] = []
     for case in cases:
@@ -274,7 +276,7 @@ def run_evaluation(
     if _runtime_artifact_identity(model_config, (primary, secondary), resolved_cache) != artifacts:
         raise RuntimeError("Evaluation model artifacts changed during the run")
     summary = _summary(corpus_root, output_root, results)
-    run_finished_at = datetime.now()
+    run_finished_at = datetime.now(_BEIJING)
     run_elapsed_sec = time.perf_counter() - run_started_perf
     _write_metrics(
         output_root / "metrics.json",
@@ -587,7 +589,7 @@ def _write_metrics(
             "false_confident_count": summary.false_confident_count,
             "auto_accept_count": sum(not x.skipped and not x.audit_needs_review for x in summary.cases),
             "system_review_count": sum(not x.skipped and x.audit_needs_review for x in summary.cases),
-            "generated": datetime.now().isoformat(timespec="seconds"),
+            "generated": datetime.now(_BEIJING).isoformat(timespec="seconds"),
         },
         "runtime": runtime,
         "model_config": model_config,
