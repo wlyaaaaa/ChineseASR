@@ -502,7 +502,20 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+_FFMPEG_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
+
+
 def _ffmpeg_version(executable: str) -> str:
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        resolved = Path(executable).resolve(strict=True)
+        stat = resolved.stat()
+        cache_key = (str(resolved), stat.st_mtime_ns, stat.st_size)
+        cached = _FFMPEG_VERSION_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        pass
     try:
         result = subprocess.run(
             [executable, "-version"],
@@ -515,7 +528,10 @@ def _ffmpeg_version(executable: str) -> str:
         )
     except Exception:
         return ""
-    return result.stdout.splitlines()[0] if result.stdout else ""
+    version = result.stdout.splitlines()[0] if result.stdout else ""
+    if cache_key is not None and version:
+        _FFMPEG_VERSION_CACHE[cache_key] = version
+    return version
 
 
 def _positive_timeout(value: float) -> float:
